@@ -98,12 +98,14 @@ class Tally(IDManagerMixin):
         neutron flux is accumulated on the pointwise energy grid of each of
         the tally's nuclides and contracted with their cross sections at the
         end of each batch. This gives the same means and uncertainties as
-        scoring directly, as long as cross sections are linearly interpolated
-        on the nuclide grids (no windowed multipole data, S(a,b) data or URR
-        probability tables), at a cost per event that does not grow with the
-        number of scores. Only neutrons contribute. If None (the default),
-        reaction rates are scored directly. Requires explicitly listed nuclides, ``multiply_density=False``, a
-        track-length or collision estimator, and scores that are 'total',
+        scoring directly, at a cost per event that does not grow with the
+        number of scores. Cross sections from URR probability tables and S(a,b)
+        data are accounted for by a per-event correction for nuclides in the
+        material where the event occurs; other nuclides use the smooth cross
+        sections there. Windowed multipole data is not supported. Only
+        neutrons contribute. If None (the default), reaction rates are scored
+        directly. Requires explicitly listed nuclides,
+        ``multiply_density=False``, a track-length or collision estimator, and scores that are 'total',
         'scatter', 'absorption', 'fission', 'nu-fission' or a reaction such
         as '(n,gamma)'.
 

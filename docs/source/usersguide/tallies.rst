@@ -470,10 +470,12 @@ Requirements and limitations:
   ``'fission'``, ``'nu-fission'`` and reactions given by name or MT number,
   such as ``'(n,gamma)'``.
 - Only neutrons contribute.
-- The results equal those of a direct tally only where cross sections are
-  linear on the nuclide grids. Windowed multipole data are rejected. Thermal
-  scattering (S(:math:`\alpha,\beta`)) data and unresolved resonance
-  probability tables are not accounted for, so the rates use the smooth
+- Windowed multipole data are rejected. Where transport uses cross sections
+  that are not linear on the grid, from unresolved resonance probability
+  tables or thermal scattering (S(:math:`\alpha,\beta`)) data, the difference
+  between those and the smooth cross sections is added to the results at each
+  such event, for the nuclides in the material where it occurs, so that the
+  results still equal those of a direct tally. Other nuclides use the smooth
   cross sections in those ranges.
 - For nuclides that are in the material where an event occurs, the grid index
   and temperature are those used in transport. For other nuclides, with

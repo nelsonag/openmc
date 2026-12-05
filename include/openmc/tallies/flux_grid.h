@@ -3,12 +3,14 @@
 
 #include <cstdint>
 
+#include "openmc/tensor.h"
 #include "openmc/vector.h"
 
 namespace openmc {
 
 class Particle;
 class Tally;
+struct NuclideMicroXS;
 
 //==============================================================================
 //! How reaction rates on a tally are scored
@@ -37,10 +39,14 @@ enum class FluxGridType {
 //! the contraction happens on each process before tally results are reduced,
 //! only the (small) reaction rates are communicated, never the flux array.
 //!
-//! The result is exact as long as the cross section is a linear interpolation
-//! on the nuclide's grid, which excludes windowed multipole data (rejected),
-//! S(a,b) data and URR probability tables (for which the smooth cross sections
-//! are used instead). Only neutrons contribute.
+//! Cross sections that are not linear on the grid are handled as follows. In
+//! the unresolved resonance range with probability tables, and in the thermal
+//! range with S(a,b) data, transport uses other cross sections than the
+//! smooth ones; for nuclides in the current material, the difference is added
+//! directly to the tally results at each such event, so the results still
+//! equal those of a direct tally. Nuclides that are not in the current
+//! material use the smooth cross sections there. Windowed multipole data is
+//! rejected. Only neutrons contribute.
 //!
 //! The flux of each nuclide is held on that nuclide's own grid at each of its
 //! loaded temperatures, and one flux array is kept for each combination of the
@@ -61,7 +67,7 @@ public:
   //! scores and estimator must be set.
   //
   //! \param[in] tally Tally that owns this flux grid
-  explicit FluxGrid(const Tally& tally);
+  explicit FluxGrid(Tally& tally);
 
   //----------------------------------------------------------------------------
   // Methods
@@ -115,10 +121,24 @@ private:
   double dot(
     int i_nuclide, int i_temp, const ScoreXS& score, const double* phi) const;
 
+  //! Add to the tally results the difference between the cross sections used
+  //! in transport (sampled from URR probability tables, or including S(a,b)
+  //! data) and the smooth cross sections that the contraction uses, for one
+  //! nuclide at one event
+  //
+  //! \param[in] micro Cached cross sections of the nuclide at this event
+  //! \param[in] i_nuclide Index in data::nuclides
+  //! \param[in] n Index of the nuclide on the tally
+  //! \param[in] filter_index Index of the tally filter bin combination
+  //! \param[in] weight Flux estimate times filter weight
+  void score_xs_correction(const NuclideMicroXS& micro, int i_nuclide, int n,
+    int64_t filter_index, double weight);
+
   //----------------------------------------------------------------------------
   // Data members
 
-  int id_;                    //!< ID of the owning tally (for messages)
+  int id_;                          //!< ID of the owning tally (for messages)
+  tensor::Tensor<double>* results_; //!< Results of the owning tally
   vector<int> i_nuclides_;    //!< Indices in data::nuclides of tally nuclides
   vector<ScoreXS> scores_;    //!< One entry per tally score
   vector<int> nuclide_block_; //!< Index in offset_ of each nuclide's first temp

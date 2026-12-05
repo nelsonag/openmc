@@ -93,13 +93,32 @@ inline void add_hat(double* v, int64_t k, double f, double weight)
   }
 }
 
+//! A hat-function contribution waiting to be added to a flux array
+struct QueuedHat {
+  double* v;
+  int64_t k;
+  double f;
+  double weight;
+};
+
+//! Contributions of the current event, per thread
+thread_local vector<QueuedHat> hat_queue;
+
+//! Queue a hat-function contribution and prefetch the memory it will update
+inline void queue_hat(double* v, int64_t k, double f, double weight)
+{
+  __builtin_prefetch(v + k, 1);
+  __builtin_prefetch(v + k + 1, 1);
+  hat_queue.push_back({v, k, f, weight});
+}
+
 } // namespace
 
 //==============================================================================
 // FluxGrid implementation
 //==============================================================================
 
-FluxGrid::FluxGrid(const Tally& tally) : id_ {tally.id_}
+FluxGrid::FluxGrid(Tally& tally) : id_ {tally.id_}, results_ {&tally.results_}
 {
   if (!settings::run_CE) {
     fatal_error(fmt::format(
@@ -258,7 +277,14 @@ void FluxGrid::score(const Particle& p, int64_t filter_index, double weight)
     if (micro.last_E == E && micro.last_sqrtkT == sqrtkT &&
         micro.index_grid >= 0 && micro.index_temp >= 0) {
       int64_t offset = offset_[nuclide_block_[n] + micro.index_temp];
-      add_hat(v, offset + micro.index_grid, micro.interp_factor, weight);
+      queue_hat(v, offset + micro.index_grid, micro.interp_factor, weight);
+
+      // In the unresolved resonance range (probability tables) and the
+      // thermal range (S(a,b) data), transport used cross sections that are
+      // not the smooth ones on the grid. The contraction will use the smooth
+      // ones for this event, so add the difference directly to the results.
+      if (micro.use_ptable || micro.index_sab != C_NONE)
+        this->score_xs_correction(micro, i_nuclide, n, filter_index, weight);
       continue;
     }
 
@@ -290,7 +316,81 @@ void FluxGrid::score(const Particle& p, int64_t filter_index, double weight)
         ++i_grid;
       double f = (E - energy[i_grid]) / (energy[i_grid + 1] - energy[i_grid]);
 
-      add_hat(v, offset_[nuclide_block_[n] + t] + i_grid, f, weight * wgts[j]);
+      queue_hat(
+        v, offset_[nuclide_block_[n] + t] + i_grid, f, weight * wgts[j]);
+    }
+  }
+
+  // Apply the queued contributions. Their cache lines were prefetched when
+  // queued, so the atomic updates (which cannot overlap their memory accesses
+  // with each other) mostly hit the cache instead of waiting on main memory
+  // one at a time.
+  for (const auto& h : hat_queue) {
+    add_hat(h.v, h.k, h.f, h.weight);
+  }
+  hat_queue.clear();
+}
+
+void FluxGrid::score_xs_correction(const NuclideMicroXS& micro, int i_nuclide,
+  int n, int64_t filter_index, double weight)
+{
+  const auto& nuc = *data::nuclides[i_nuclide];
+  const auto& xs = nuc.xs_[micro.index_temp];
+  int i = micro.index_grid;
+  double f = micro.interp_factor;
+
+  // Smooth cross section of a column of Nuclide::xs_ at this event, which is
+  // what the contraction of the hat-function flux gives
+  auto smooth = [&](int column) {
+    return (1.0 - f) * xs(i, column) + f * xs(i + 1, column);
+  };
+
+  int n_scores = scores_.size();
+  for (int s = 0; s < n_scores; ++s) {
+    const auto& score = scores_[s];
+
+    // Cross section a direct tally uses (see score_general_ce_nonanalog and
+    // get_nuclide_xs) minus the smooth one. Nuclide::calculate_urr_xs
+    // replaces the elastic, capture and fission cross sections (and therefore
+    // the total, absorption and nu-fission), and Nuclide::calculate_sab_xs
+    // replaces the elastic and total ones. Other reactions are unchanged.
+    double delta = 0.0;
+    switch (score.kind) {
+    case ScoreXS::Kind::COLUMN:
+      if (score.value == Nuclide::XS_TOTAL) {
+        delta = micro.total - smooth(Nuclide::XS_TOTAL);
+      } else if (score.value == Nuclide::XS_ABSORPTION) {
+        delta = micro.absorption - smooth(Nuclide::XS_ABSORPTION);
+      } else if (score.value == Nuclide::XS_FISSION) {
+        delta = micro.fission - smooth(Nuclide::XS_FISSION);
+      } else if (score.value == Nuclide::XS_NU_FISSION) {
+        delta = micro.nu_fission - smooth(Nuclide::XS_NU_FISSION);
+      }
+      break;
+    case ScoreXS::Kind::SCATTER:
+      delta = (micro.total - micro.absorption) -
+              (smooth(Nuclide::XS_TOTAL) - smooth(Nuclide::XS_ABSORPTION));
+      break;
+    case ScoreXS::Kind::REACTION:
+      if ((score.value == N_GAMMA && micro.use_ptable) ||
+          score.value == ELASTIC) {
+        auto index = nuc.reaction_index_[score.value];
+        double rx_smooth = 0.0;
+        if (index < nuc.reactions_.size()) {
+          rx_smooth = nuc.reactions_[index]->xs(micro);
+        }
+        double rx_urr = (score.value == N_GAMMA)
+                          ? micro.absorption - micro.fission
+                          : micro.elastic;
+        delta = rx_urr - rx_smooth;
+      }
+      break;
+    }
+
+    if (delta != 0.0) {
+#pragma omp atomic
+      results_->operator()(
+        filter_index, n * n_scores + s, TallyResult::VALUE) += weight * delta;
     }
   }
 }
@@ -306,6 +406,10 @@ double FluxGrid::dot(
   // cross section that is linear between grid points
   switch (score.kind) {
   case ScoreXS::Kind::COLUMN: {
+    // Fission columns of non-fissionable nuclides are zero, so skip them
+    if (!nuc.fissionable_ && (score.value == Nuclide::XS_FISSION ||
+                               score.value == Nuclide::XS_NU_FISSION))
+      return 0.0;
     const auto& xs = nuc.xs_[i_temp];
     for (int i = 0; i < n; ++i)
       sum += xs(i, score.value) * phi[i];

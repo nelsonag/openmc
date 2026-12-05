@@ -59,21 +59,30 @@ def _tally(name, filters, estimator, flux_grid=None):
     return tally
 
 
-def _compared_bins(nuc, score, estimator):
+def _compared_bins(nuc, score, estimator, present_only=False):
     """Material bins in which a direct tally gives the true reaction rate"""
     # Direct fission tallies skip materials that are not fissionable, even
     # for nuclides that are not in the material with multiply_density=False
     mats = [0] if score in ('fission', 'nu-fission') else [0, 1]
     # Direct collision-estimator tallies evaluate cross sections of nuclides
     # that are not in the material at the post-collision energy
-    if estimator == 'collision':
+    # With probability tables, a direct tally samples new URR cross sections
+    # for nuclides that are not in the material, which the grid flux does not
+    if estimator == 'collision' or present_only:
         mats = [m for m in mats if nuc in PRESENT[m]]
     return mats
 
 
+@pytest.mark.parametrize('physics', ['smooth', 'ptables_sab'])
 @pytest.mark.parametrize('estimator', ['tracklength', 'collision'])
-def test_matches_direct(run_in_tmpdir, model, estimator):
+def test_matches_direct(run_in_tmpdir, model, estimator, physics):
     flux_grid = 'nuclide'
+    present_only = physics == 'ptables_sab'
+    if present_only:
+        # Cross sections from URR probability tables and S(a,b) data are not
+        # linear on the grid; the flux grid corrects for them at each event
+        model.settings.ptables = True
+        model.materials[1].add_s_alpha_beta('c_H_in_H2O')
     mat_filter = openmc.MaterialFilter(model.materials)
     energy_filter = openmc.EnergyFilter(GROUP_EDGES)
     model.tallies = [
@@ -95,7 +104,8 @@ def test_matches_direct(run_in_tmpdir, model, estimator):
 
             for nuc in NUCLIDES:
                 for score in SCORES:
-                    mats = _compared_bins(nuc, score, estimator)
+                    mats = _compared_bins(nuc, score, estimator,
+                                          present_only)
                     for value, rtol in (('mean', 1e-10), ('std_dev', 1e-6)):
                         kwargs = dict(nuclides=[nuc], scores=[score],
                                       value=value)
