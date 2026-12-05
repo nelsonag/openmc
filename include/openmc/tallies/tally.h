@@ -5,6 +5,7 @@
 #include "openmc/memory.h" // for unique_ptr
 #include "openmc/span.h"
 #include "openmc/tallies/filter.h"
+#include "openmc/tallies/flux_grid.h"
 #include "openmc/tallies/trigger.h"
 #include "openmc/vector.h"
 
@@ -107,6 +108,9 @@ public:
 
   bool higher_moments() const { return higher_moments_; }
 
+  //! How reaction rates are scored (directly or from a flux grid)
+  FluxGridType flux_grid_type() const { return flux_grid_type_; }
+
   //----------------------------------------------------------------------------
   // Other methods.
 
@@ -177,6 +181,10 @@ public:
 
   int deriv_ {C_NONE}; //!< Index of a TallyDerivative object for diff tallies.
 
+  //! Flux on nuclide energy grids that is contracted into reaction rates at
+  //! the end of each batch (null when reaction rates are scored directly)
+  unique_ptr<FluxGrid> flux_grid_;
+
 private:
   //----------------------------------------------------------------------------
   // Private data.
@@ -193,6 +201,9 @@ private:
 
   //! Whether to accumulate higher moments (third and fourth)
   bool higher_moments_ {false};
+
+  //! How reaction rates are scored
+  FluxGridType flux_grid_type_ {FluxGridType::NONE};
 
   int64_t index_;
 };

@@ -93,6 +93,21 @@ class Tally(IDManagerMixin):
         Whether reaction rates should be multiplied by atom density
 
         .. versionadded:: 0.14.0
+    flux_grid : {'nuclide'} or None
+        If 'nuclide', rather than scoring each reaction rate at every event, a
+        neutron flux is accumulated on the pointwise energy grid of each of
+        the tally's nuclides and contracted with their cross sections at the
+        end of each batch. This gives the same means and uncertainties as
+        scoring directly, as long as cross sections are linearly interpolated
+        on the nuclide grids (no windowed multipole data, S(a,b) data or URR
+        probability tables), at a cost per event that does not grow with the
+        number of scores. Only neutrons contribute. If None (the default),
+        reaction rates are scored directly. Requires explicitly listed nuclides, ``multiply_density=False``, a
+        track-length or collision estimator, and scores that are 'total',
+        'scatter', 'absorption', 'fission', 'nu-fission' or a reaction such
+        as '(n,gamma)'.
+
+        .. versionadded:: 0.16.1
     filters : list of openmc.Filter
         List of specified filters for the tally
     nuclides : list of str
@@ -169,6 +184,7 @@ class Tally(IDManagerMixin):
         self._triggers = cv.CheckedList(openmc.Trigger, 'tally triggers')
         self._derivative = None
         self._multiply_density = True
+        self._flux_grid = None
 
         self._num_realizations = 0
         self._with_summary = False
@@ -227,7 +243,8 @@ class Tally(IDManagerMixin):
             self_nuclides.remove('total')
         if other_nuclides != self_nuclides:
             return False
-        for attr in {'scores', 'triggers', 'derivative', 'multiply_density'}:
+        for attr in {'scores', 'triggers', 'derivative', 'multiply_density',
+                     'flux_grid'}:
             if getattr(other, attr) != getattr(self, attr):
                 return False
         return True
@@ -245,6 +262,8 @@ class Tally(IDManagerMixin):
         parts.append('{: <15}=\t{}'.format('Scores', self.scores))
         parts.append('{: <15}=\t{}'.format('Estimator', self.estimator))
         parts.append('{: <15}=\t{}'.format('Multiply dens.', self.multiply_density))
+        if self.flux_grid is not None:
+            parts.append('{: <15}=\t{}'.format('Flux grid', self.flux_grid))
         return '\n\t'.join(parts)
 
     @staticmethod
@@ -283,6 +302,15 @@ class Tally(IDManagerMixin):
     def multiply_density(self, value):
         cv.check_type('multiply density', value, bool)
         self._multiply_density = value
+
+    @property
+    def flux_grid(self):
+        return self._flux_grid
+
+    @flux_grid.setter
+    def flux_grid(self, value):
+        cv.check_value('flux grid', value, ('nuclide', None))
+        self._flux_grid = value
 
     @property
     def higher_moments(self) -> bool:
@@ -1239,6 +1267,10 @@ class Tally(IDManagerMixin):
         if self.estimator != other.estimator:
             return False
 
+        # Must score reaction rates the same way
+        if self.flux_grid != other.flux_grid:
+            return False
+
         equal_filters = sorted(self.filters) == sorted(other.filters)
         equal_nuclides = sorted(self.nuclides) == sorted(other.nuclides)
         equal_scores = sorted(self.scores) == sorted(other.scores)
@@ -1495,6 +1527,11 @@ class Tally(IDManagerMixin):
             subelement = ET.SubElement(element, "higher_moments")
             subelement.text = str(self.higher_moments).lower()
 
+        # Optional flux grid
+        if self.flux_grid is not None:
+            subelement = ET.SubElement(element, "flux_grid")
+            subelement.text = self.flux_grid
+
         return element
 
     def add_results(self, statepoint: cv.PathLike | openmc.StatePoint):
@@ -1632,6 +1669,11 @@ class Tally(IDManagerMixin):
         estimator = get_text(elem, "estimator")
         if estimator is not None:
             tally.estimator = estimator
+
+        # Set flux grid
+        flux_grid = get_text(elem, "flux_grid")
+        if flux_grid is not None and flux_grid != 'none':
+            tally.flux_grid = flux_grid
 
         # Read triggers
         tally.triggers = [

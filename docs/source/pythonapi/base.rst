@@ -150,7 +150,6 @@ Constructing Tallies
    openmc.WeightFilter
    openmc.ZernikeFilter
    openmc.ZernikeRadialFilter
-   openmc.NuclideGridFilter
    openmc.ParentNuclideFilter
    openmc.ParticleFilter
    openmc.ReactionFilter

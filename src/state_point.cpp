@@ -215,6 +215,10 @@ extern "C" int openmc_statepoint_write(const char* filename, bool* write_source)
           write_attribute(tally_group, "higher_moments", 0);
         }
 
+        if (tally->flux_grid_type() == FluxGridType::NUCLIDE) {
+          write_dataset(tally_group, "flux_grid", "nuclide");
+        }
+
         if (tally->estimator_ == TallyEstimator::ANALOG) {
           write_dataset(tally_group, "estimator", "analog");
         } else if (tally->estimator_ == TallyEstimator::TRACKLENGTH) {

@@ -109,6 +109,18 @@ Tally::Tally(pugi::xml_node node)
   if (check_for_node(node, "higher_moments")) {
     higher_moments_ = get_node_value_bool(node, "higher_moments");
   }
+
+  // Optionally score reaction rates from a flux on nuclide energy grids. The
+  // grid itself is built in init_results(), once nuclear data is loaded.
+  if (check_for_node(node, "flux_grid")) {
+    auto grid = get_node_value(node, "flux_grid", true, true);
+    if (grid == "nuclide") {
+      flux_grid_type_ = FluxGridType::NUCLIDE;
+    } else if (grid != "none") {
+      fatal_error(
+        fmt::format("Invalid flux_grid '{}' on tally {}.", grid, id_));
+    }
+  }
   // =======================================================================
   // READ DATA FOR FILTERS
 
@@ -375,43 +387,6 @@ Tally::Tally(pugi::xml_node node)
     } else {
       throw std::runtime_error {
         fmt::format("Invalid estimator '{}' on tally {}", est, id_)};
-    }
-  }
-
-  // Nuclide grid filters accumulate a flux on nuclide energy grids that is
-  // contracted with cross sections after the simulation
-  if (this->has_filter(FilterType::NUCLIDE_GRID)) {
-    if (scores_.size() != 1 || scores_[0] != SCORE_FLUX) {
-      fatal_error(fmt::format(
-        "Tally {} has a nuclide grid filter and must have 'flux' as its only "
-        "score.",
-        id_));
-    }
-    if (nuclides_.size() != 1 || nuclides_[0] != -1) {
-      fatal_error(fmt::format("Tally {} has a nuclide grid filter and cannot "
-                              "have nuclides other than 'total'.",
-        id_));
-    }
-    if (estimator_ == TallyEstimator::ANALOG) {
-      fatal_error(fmt::format("Tally {} has a nuclide grid filter, which "
-                              "requires a track-length or collision estimator.",
-        id_));
-    }
-    if (deriv_ != C_NONE) {
-      fatal_error(fmt::format("Tally {} has a nuclide grid filter and cannot "
-                              "have a derivative.",
-        id_));
-    }
-    for (auto type : this->filter_types()) {
-      if (type == FilterType::ENERGY_OUT || type == FilterType::MU ||
-          type == FilterType::MUSURFACE || type == FilterType::REACTION ||
-          type == FilterType::PARTICLE_PRODUCTION ||
-          type == FilterType::DELAYED_GROUP) {
-        fatal_error(fmt::format("Tally {} has a nuclide grid filter, which "
-                                "cannot be combined with post-collision or "
-                                "reaction-dependent filters.",
-          id_));
-      }
     }
   }
 
@@ -877,6 +852,13 @@ void Tally::init_results()
     results_ = tensor::Tensor<double>({static_cast<size_t>(n_filter_bins_),
       static_cast<size_t>(n_scores), size_t {3}});
   }
+
+  // Build the flux grid now that nuclear data is loaded
+  if (flux_grid_type_ != FluxGridType::NONE) {
+    flux_grid_ = make_unique<FluxGrid>(*this);
+  } else {
+    flux_grid_.reset();
+  }
 }
 
 void Tally::reset()
@@ -885,6 +867,8 @@ void Tally::reset()
   if (results_.size() != 0) {
     results_.fill(0.0);
   }
+  if (flux_grid_)
+    flux_grid_->reset();
 }
 
 void Tally::accumulate()
@@ -1126,6 +1110,14 @@ void reduce_tally_results()
 
 void accumulate_tallies()
 {
+  // Contract the flux on nuclide energy grids into reaction rates. This is
+  // done on each process before reduction so that only the rates are reduced.
+  for (int i_tally : model::active_tallies) {
+    auto& tally {model::tallies[i_tally]};
+    if (tally->flux_grid_)
+      tally->flux_grid_->contract(*tally);
+  }
+
 #ifdef OPENMC_MPI
   // Combine tally results onto master process
   if (mpi::n_procs > 1) {

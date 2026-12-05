@@ -438,6 +438,9 @@ class StatePoint:
                     if 'higher_moments' in group.attrs:
                         tally.higher_moments = bool(group.attrs['higher_moments'][()])
 
+                    if 'flux_grid' in group:
+                        tally.flux_grid = group['flux_grid'][()].decode()
+
                     # Read the number of realizations
                     n_realizations = group['n_realizations'][()]
 

@@ -135,6 +135,13 @@ public:
   array<size_t, 902> reaction_index_;      //!< Index of each reaction
   vector<int> index_inelastic_scatter_;
 
+  // Column indices of the cross sections in xs_
+  static int XS_TOTAL;
+  static int XS_ABSORPTION;
+  static int XS_FISSION;
+  static int XS_NU_FISSION;
+  static int XS_PHOTON_PROD;
+
 private:
   void create_derived(
     const Function1D* prompt_photons, const Function1D* delayed_photons);
@@ -144,12 +151,6 @@ private:
   //! \param[in] T Temperature in [K]
   //! \return Temperature index and interpolation factor
   std::pair<int64_t, double> find_temperature(double T) const;
-
-  static int XS_TOTAL;
-  static int XS_ABSORPTION;
-  static int XS_FISSION;
-  static int XS_NU_FISSION;
-  static int XS_PHOTON_PROD;
 };
 
 //==============================================================================

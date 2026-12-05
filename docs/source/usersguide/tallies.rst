@@ -420,6 +420,67 @@ as having zero atom density.
 
 .. _usersguide_tally_normalization:
 
+--------------------------------------
+Reaction Rates from a Grid-Wise Flux
+--------------------------------------
+
+A tally with many nuclides and scores, such as the reaction-rate tally that
+depletion needs, normally evaluates every cross section of every nuclide at
+each event, which can take much longer than transporting the particles.
+Setting :attr:`Tally.flux_grid` avoids this. Each event instead adds to a
+neutron flux held on the pointwise energy grid of each tallied nuclide, and at
+the end of every batch this flux is multiplied by the cross sections and summed
+to give the tally's reaction rates::
+
+    tally = openmc.Tally()
+    tally.filters = [openmc.MaterialFilter(burnable_materials)]
+    tally.nuclides = ['U235', 'U238', 'Pu239', 'Xe135']
+    tally.scores = ['fission', '(n,gamma)', '(n,2n)']
+    tally.multiply_density = False
+    tally.flux_grid = 'nuclide'
+
+Pointwise cross sections are linear between the points of a nuclide's energy
+grid. An event at energy :math:`E` between grid points :math:`E_i` and
+:math:`E_{i+1}`, with :math:`f = (E - E_i)/(E_{i+1} - E_i)`, therefore adds
+:math:`(1-f)\phi` to the flux at point :math:`i` and :math:`f\phi` to the flux
+at point :math:`i+1`, where :math:`\phi` is the track-length or collision
+estimate of the flux. Any reaction rate of the nuclide is then
+:math:`\sum_i \sigma_i \Phi_i`, which is exactly what a direct tally of the
+same events gives. Because the rates are formed every batch, the results have
+the usual means and uncertainties and can be used like those of any other
+tally.
+
+Each event updates two points per nuclide, instead of evaluating every score of
+every nuclide, and the end-of-batch work is small compared with transport. In a
+fuel pin with 350 nuclides and 7 scores per nuclide, this reduced the time that
+the tally added to the simulation by about a factor of five.
+
+One flux array is kept per combination of filter bins, with as many points as
+the nuclide grids have in total (about four million, or 35 MB, for a few
+hundred nuclides), so filters with many bins, such as a fine
+:class:`EnergyFilter`, use a lot of memory.
+
+Requirements and limitations:
+
+- The tally must list its nuclides explicitly (no ``'total'``), set
+  :attr:`Tally.multiply_density` to ``False`` and use a track-length or
+  collision estimator. Filters that need the outcome of a collision, such as
+  :class:`EnergyoutFilter`, are not allowed.
+- The supported scores are ``'total'``, ``'scatter'``, ``'absorption'``,
+  ``'fission'``, ``'nu-fission'`` and reactions given by name or MT number,
+  such as ``'(n,gamma)'``.
+- Only neutrons contribute.
+- The results equal those of a direct tally only where cross sections are
+  linear on the nuclide grids. Windowed multipole data are rejected. Thermal
+  scattering (S(:math:`\alpha,\beta`)) data and unresolved resonance
+  probability tables are not accounted for, so the rates use the smooth
+  cross sections in those ranges.
+- For nuclides that are in the material where an event occurs, the grid index
+  and temperature are those used in transport. For other nuclides, with
+  ``temperature['method'] = 'interpolation'`` the event is split between the
+  two bounding temperatures instead of sampling one, which gives the same
+  result on average.
+
 ------------------------------
 Normalization of Tally Results
 ------------------------------

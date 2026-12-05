@@ -22,7 +22,7 @@ __all__ = [
     'EnergyFilter', 'EnergyoutFilter', 'EnergyFunctionFilter', 'LegendreFilter',
     'MaterialFilter', 'MaterialFromFilter', 'MeshFilter', 'MeshBornFilter',
     'MeshMaterialFilter', 'MeshSurfaceFilter', 'MuFilter', 'MuSurfaceFilter',
-    'NuclideGridFilter', 'ParentNuclideFilter', 'ParticleFilter', 'ParticleProductionFilter', 'PolarFilter',
+    'ParentNuclideFilter', 'ParticleFilter', 'ParticleProductionFilter', 'PolarFilter',
     'ReactionFilter', 'SphericalHarmonicsFilter', 'SpatialLegendreFilter',
     'SurfaceFilter', 'TimeFilter', 'UniverseFilter', 'WeightFilter', 'ZernikeFilter',
     'ZernikeRadialFilter', 'filters'
@@ -591,10 +591,6 @@ class MuSurfaceFilter(Filter):
     filter_type = 'musurface'
 
 
-class NuclideGridFilter(Filter):
-    filter_type = 'nuclidegrid'
-
-
 class ParentNuclideFilter(Filter):
     filter_type = 'parentnuclide'
 
@@ -732,7 +728,6 @@ _FILTER_TYPE_MAP = {
     'meshsurface': MeshSurfaceFilter,
     'mu': MuFilter,
     'musurface': MuSurfaceFilter,
-    'nuclidegrid': NuclideGridFilter,
     'parentnuclide': ParentNuclideFilter,
     'particle': ParticleFilter,
     'particleproduction': ParticleProductionFilter,

@@ -2421,6 +2421,13 @@ void score_tracklength_tally_general(
       auto filter_index = filter_iter.index_;
       auto filter_weight = filter_iter.weight_;
 
+      // Reaction rates are recovered from a flux on nuclide energy grids at
+      // the end of the batch
+      if (tally.flux_grid_) {
+        tally.flux_grid_->score(p, filter_index, flux * filter_weight);
+        continue;
+      }
+
       // Loop over nuclide bins.
       for (auto i = 0; i < tally.nuclides_.size(); ++i) {
         auto i_nuclide = tally.nuclides_[i];
@@ -2551,6 +2558,13 @@ void score_collision_tally(Particle& p)
       auto filter_index = filter_iter.index_;
       auto filter_weight = filter_iter.weight_;
 
+      // Reaction rates are recovered from a flux on nuclide energy grids at
+      // the end of the batch
+      if (tally.flux_grid_) {
+        tally.flux_grid_->score(p, filter_index, flux * filter_weight);
+        continue;
+      }
+
       // Loop over nuclide bins.
       for (auto i = 0; i < tally.nuclides_.size(); ++i) {
         auto i_nuclide = tally.nuclides_[i];
@@ -2628,7 +2642,7 @@ void score_meshsurface_tally(Particle& p, const vector<int>& tallies)
       // for a further scoring function.
       double score = current * filter_weight;
       for (auto score_index = 0; score_index < tally.scores_.size();
-           ++score_index) {
+        ++score_index) {
 #pragma omp atomic
         tally.results_(filter_index, score_index, TallyResult::VALUE) += score;
       }
@@ -2682,7 +2696,7 @@ void score_surface_tally(
 
       // Loop over scores.
       for (auto score_index = 0; score_index < tally.scores_.size();
-           ++score_index) {
+        ++score_index) {
         auto score_bin = tally.scores_[score_index];
         double score;
         if (score_bin == SCORE_CURRENT) {
@@ -2762,7 +2776,7 @@ void score_pulse_height_tally(Particle& p, const vector<int>& tallies)
 
           // Loop over scores.
           for (auto score_index = 0; score_index < tally.scores_.size();
-               ++score_index) {
+            ++score_index) {
 #pragma omp atomic
             tally.results_(filter_index, score_index, TallyResult::VALUE) +=
               filter_weight;

@@ -75,6 +75,15 @@ The ``<tally>`` element accepts the following sub-elements:
 
     *Default*: true
 
+  :flux_grid:
+    How reaction rates are scored. With "none", each reaction rate is scored
+    at every event. With "nuclide", a neutron flux is accumulated on the
+    pointwise energy grid of each nuclide and contracted with cross sections into reaction rates at the end of every
+    batch. Requires explicitly listed nuclides, ``multiply_density`` set to
+    false, and a track-length or collision estimator.
+
+    *Default*: none
+
   :trigger:
     Precision trigger applied to all filter bins and nuclides for this tally.
     It must specify the trigger's type, threshold and scores to which it will
