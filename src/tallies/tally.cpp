@@ -378,6 +378,43 @@ Tally::Tally(pugi::xml_node node)
     }
   }
 
+  // Nuclide grid filters accumulate a flux on nuclide energy grids that is
+  // contracted with cross sections after the simulation
+  if (this->has_filter(FilterType::NUCLIDE_GRID)) {
+    if (scores_.size() != 1 || scores_[0] != SCORE_FLUX) {
+      fatal_error(fmt::format(
+        "Tally {} has a nuclide grid filter and must have 'flux' as its only "
+        "score.",
+        id_));
+    }
+    if (nuclides_.size() != 1 || nuclides_[0] != -1) {
+      fatal_error(fmt::format("Tally {} has a nuclide grid filter and cannot "
+                              "have nuclides other than 'total'.",
+        id_));
+    }
+    if (estimator_ == TallyEstimator::ANALOG) {
+      fatal_error(fmt::format("Tally {} has a nuclide grid filter, which "
+                              "requires a track-length or collision estimator.",
+        id_));
+    }
+    if (deriv_ != C_NONE) {
+      fatal_error(fmt::format("Tally {} has a nuclide grid filter and cannot "
+                              "have a derivative.",
+        id_));
+    }
+    for (auto type : this->filter_types()) {
+      if (type == FilterType::ENERGY_OUT || type == FilterType::MU ||
+          type == FilterType::MUSURFACE || type == FilterType::REACTION ||
+          type == FilterType::PARTICLE_PRODUCTION ||
+          type == FilterType::DELAYED_GROUP) {
+        fatal_error(fmt::format("Tally {} has a nuclide grid filter, which "
+                                "cannot be combined with post-collision or "
+                                "reaction-dependent filters.",
+          id_));
+      }
+    }
+  }
+
 #ifdef OPENMC_LIBMESH_ENABLED
   // ensure a tracklength tally isn't used with a libMesh filter
   for (auto i : this->filters_) {
