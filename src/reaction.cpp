@@ -214,6 +214,10 @@ std::unordered_map<int, std::string> REACTION_NAME_MAP {
   {SCORE_IFP_TIME_NUM, "ifp-time-numerator"},
   {SCORE_IFP_BETA_NUM, "ifp-beta-numerator"},
   {SCORE_IFP_DENOM, "ifp-denominator"},
+  {SCORE_NDPP_SCATTER, "ndpp-scatter"},
+  {SCORE_NDPP_NU_SCATTER, "ndpp-nu-scatter"},
+  {SCORE_NDPP_NU_FISSION, "ndpp-nu-fission"},
+  {SCORE_NDPP_PROMPT_NU_FISSION, "ndpp-prompt-nu-fission"},
   // Normal ENDF-based reactions
   {TOTAL_XS, "(n,total)"},
   {ELASTIC, "(n,elastic)"},

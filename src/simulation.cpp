@@ -11,6 +11,7 @@
 #include "openmc/ifp.h"
 #include "openmc/material.h"
 #include "openmc/message_passing.h"
+#include "openmc/ndpp.h"
 #include "openmc/nuclide.h"
 #include "openmc/openmp_interface.h"
 #include "openmc/output.h"
@@ -117,6 +118,9 @@ int openmc_simulation_init()
   for (auto& mat : model::materials) {
     mat->init_nuclide_index();
   }
+
+  // Load the NDPP library and check the tallies that use it
+  initialize_ndpp();
 
   // Reset global variables -- this is done before loading state point (as that
   // will potentially populate k_generation and entropy)

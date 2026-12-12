@@ -364,6 +364,7 @@ list(APPEND libopenmc_SOURCES
   src/mgxs_interface.cpp
   src/ncrystal_interface.cpp
   src/ncrystal_load.cpp
+  src/ndpp.cpp
   src/nuclide.cpp
   src/openmc.cpp
   src/output.cpp

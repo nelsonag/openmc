@@ -205,6 +205,68 @@ had a collision at every event. Thus, for tallies with outgoing-energy filters
 or for tallies of scattering moments (which require the scattering cosine of
 the change-in-angle), we must use an analog estimator.
 
+.. _methods_ndpp:
+
+--------------------------------------------
+Scattering Matrices from Pre-Integrated Data
+--------------------------------------------
+
+The analog estimate of a scattering matrix scores each scattering event to the
+one outgoing group and angular bin that the sampled collision lands in. The
+outgoing distribution of a collision, however, is known before it is sampled:
+it is given by the nuclear data at the incoming energy. The NDPP code
+integrates it over each outgoing group :math:`g` ahead of time, for nuclide
+:math:`n` and reaction :math:`r`:
+
+.. math::
+    :label: ndpp-moments
+
+    S_{n,r,l,g}(E) = \int_{E_g}^{E_{g+1}} dE' \int_{-1}^{1} d\mu \,
+    P_l(\mu) f_{n,r}(E \rightarrow E', \mu),
+
+where :math:`f_{n,r}` is the probability density of the outgoing energy
+:math:`E'` and scattering cosine :math:`\mu` and :math:`P_l` is a Legendre
+polynomial. Histogram data replaces :math:`P_l(\mu)` with the indicator
+function of a cosine bin. The NDPP library stores these on an incoming energy
+grid, between whose points they are interpolated linearly: the elastic
+scattering distribution (normalized, at each temperature), the whole thermal
+scattering distribution of an :math:`S(\alpha,\beta)` table (normalized, at
+each temperature), and the sum over the other scattering reactions weighted by
+their cross sections :math:`\sum_r \sigma_{n,r}(E) S_{n,r,l,g}(E)`, with or
+without their neutron yields. The expected scattering rate from energy
+:math:`E` into group :math:`g` with moment :math:`l` is then
+
+.. math::
+    :label: ndpp-scatter-rate
+
+    \Sigma_{s,l,g}(E) = \sum_n N_n \left[ \sigma_{n,t}(E)
+    S^{t}_{n,l,g}(E) + \left( \sigma_{n,el}(E) - \sigma_{n,t}(E) \right)
+    S^{el}_{n,l,g}(E) + \sum_{r \in I} \sigma_{n,r}(E) S_{n,r,l,g}(E)
+    \right],
+
+where :math:`\sigma_{n,el}` is the elastic cross section that OpenMC uses for
+the nuclide (which includes the bound thermal scattering cross section
+:math:`\sigma_{n,t}` where :math:`S(\alpha,\beta)` data applies, and is zero
+otherwise), :math:`I` is the set of the nuclide's other scattering reactions,
+and the cross sections are those OpenMC computes for the event,
+including probability table and windowed multipole values. The temperature of
+the data is the one OpenMC selected for the cross sections, so stochastic
+temperature interpolation also applies to it.
+
+Since equation :eq:`ndpp-scatter-rate` depends only on the incoming energy, it
+can be scored with the track-length estimator of equation
+:eq:`track-length-estimator`, or with the collision estimator, to every
+outgoing group and moment at once. With the analog estimator, a scattering
+event off nuclide :math:`n` scores the expected outgoing distribution of a
+scatter off that nuclide, the bracketed term of equation
+:eq:`ndpp-scatter-rate` divided by its scattering cross section
+:math:`\sigma_{n,s}(E)`. In each case the mean is that of the analog scattering
+matrix, and the variance is lower since no outgoing group or angle is sampled.
+
+Fission spectra are treated in the same way: the score is
+:math:`\sum_n N_n \nu\sigma_{n,f}(E) \chi_{n,g}(E)`, where :math:`\chi_{n,g}`
+is the fraction of fission neutrons emitted into group :math:`g`.
+
 -----------------------------------
 Surface-Integrated Flux and Current
 -----------------------------------
