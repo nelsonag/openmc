@@ -162,8 +162,10 @@ def _run(model):
     return model.run(**kwargs)
 
 
-@pytest.mark.parametrize('estimator', ['tracklength', 'collision'])
-def test_ndpp_scores(model, estimator):
+@pytest.mark.parametrize('estimator, event_based', [
+    ('tracklength', False), ('collision', False), ('tracklength', True)])
+def test_ndpp_scores(model, estimator, event_based):
+    model.settings.event_based = event_based
     sp_path = _run(model)
     with openmc.StatePoint(sp_path) as sp:
         def values(name, score, nuclide=None):

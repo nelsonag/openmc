@@ -410,6 +410,22 @@ void add_nuclide_chi(Particle& p, int i_nuclide, double weight, int score_bin,
 }
 
 //! Move the buffer's contents into the tally results and clear the buffer
+//! Scratch space for one NDPP score: one value per outgoing group and angular
+//! bin, kept zeroed between scores. Each thread has its own, allocated on its
+//! first NDPP score, so scoring itself never allocates.
+double* scratch_buffer()
+{
+  thread_local vector<double> buffer;
+  int n_angle = data::ndpp_scatter_format == NdppScatterFormat::LEGENDRE
+                  ? data::ndpp_order + 1
+                  : data::ndpp_order;
+  auto size =
+    static_cast<std::size_t>(data::ndpp_group_edges.size() - 1) * n_angle;
+  if (buffer.size() < size)
+    buffer.resize(size, 0.0);
+  return buffer.data();
+}
+
 void flush_buffer(Tally& tally, int score_index, int64_t filter_index,
   int n_out, double* buffer, int g_lo, int g_hi)
 {
@@ -541,16 +557,6 @@ void initialize_ndpp()
   }
 }
 
-int64_t ndpp_buffer_size()
-{
-  if (data::ndpp_group_edges.empty())
-    return 0;
-  int n_angle = data::ndpp_scatter_format == NdppScatterFormat::LEGENDRE
-                  ? data::ndpp_order + 1
-                  : data::ndpp_order;
-  return static_cast<int64_t>(data::ndpp_group_edges.size() - 1) * n_angle;
-}
-
 void score_ndpp_nonanalog(Particle& p, Tally& tally, int score_bin,
   int score_index, int64_t filter_index, double filter_weight, int i_nuclide,
   double atom_density, double flux)
@@ -565,7 +571,7 @@ void score_ndpp_nonanalog(Particle& p, Tally& tally, int score_bin,
   bool nu = score_bin == SCORE_NDPP_NU_SCATTER;
   int n_out = chi ? 1 : tally.ndpp_n_angle_;
   bool sum_angles = chi ? false : tally.ndpp_sum_angles_;
-  double* buffer = p.ndpp_buffer().data();
+  double* buffer = scratch_buffer();
   int g_lo = data::ndpp_group_edges.size();
   int g_hi = -1;
 
@@ -614,7 +620,7 @@ void score_ndpp_analog(Particle& p, Tally& tally, int score_bin,
 
   bool nu = score_bin == SCORE_NDPP_NU_SCATTER;
   int n_out = tally.ndpp_n_angle_;
-  double* buffer = p.ndpp_buffer().data();
+  double* buffer = scratch_buffer();
   int g_lo = data::ndpp_group_edges.size();
   int g_hi = -1;
   add_nuclide_scatter(p, i_nuclide, weight * filter_weight / sigma_s, nu, n_out,

@@ -6,7 +6,6 @@
 #include "openmc/error.h"
 #include "openmc/geometry.h"
 #include "openmc/material.h"
-#include "openmc/ndpp.h"
 #include "openmc/nuclide.h"
 #include "openmc/photon.h"
 #include "openmc/settings.h"
@@ -105,9 +104,6 @@ ParticleData::ParticleData()
 
   // Allocate space for tally filter matches
   filter_matches_.resize(model::tally_filters.size());
-
-  // Allocate scratch space for NDPP tallies, if any
-  ndpp_buffer_.resize(ndpp_buffer_size(), 0.0);
 
   // Create microscopic cross section caches
   neutron_xs_.resize(data::nuclides.size());

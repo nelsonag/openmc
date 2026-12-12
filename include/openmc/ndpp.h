@@ -211,10 +211,6 @@ bool is_ndpp_score(int score);
 //! initialization, after the tallies' filters and scores are final.
 void initialize_ndpp();
 
-//! Size of the per-particle buffer that NDPP scoring needs, or 0 if no tally
-//! uses NDPP data
-int64_t ndpp_buffer_size();
-
 //! Score an NDPP score with a track-length or collision estimator
 //
 //! Adds the pre-integrated data of the nuclide (or of every nuclide in the
