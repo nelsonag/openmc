@@ -441,6 +441,30 @@ The results are arranged as they would be for the ``scatter`` score with the
 same filters. Each bin of the outgoing energy and angular filters is filled
 from the data, and the tally is normalized like any other reaction rate.
 
+These scores can also produce multi-group cross sections with
+:mod:`openmc.mgxs`. The ``'ndpp scatter matrix'`` and ``'ndpp nu-scatter
+matrix'`` types are :class:`openmc.mgxs.ScatterMatrixXS` with its
+``formulation`` set to ``'ndpp'``, and the ``'ndpp chi'`` and ``'ndpp
+chi-prompt'`` types are :class:`openmc.mgxs.Chi` with the same formulation.
+They use the track-length estimator by default. The library's path is set on
+the :class:`openmc.mgxs.Library`, which passes it to the tallies::
+
+    mgxs_lib = openmc.mgxs.Library(model.geometry)
+    mgxs_lib.energy_groups = openmc.mgxs.EnergyGroups('MPACT-51')
+    mgxs_lib.mgxs_types = ['total', 'absorption', 'nu-fission',
+                           'ndpp scatter matrix', 'ndpp nu-scatter matrix',
+                           'ndpp chi']
+    mgxs_lib.correction = None
+    mgxs_lib.legendre_order = 2
+    mgxs_lib.ndpp_library = 'ndpp_mpact51.h5'
+    mgxs_lib.build_library()
+    mgxs_lib.add_to_tallies(model.tallies)
+
+When it builds a multi-group library with
+:meth:`openmc.mgxs.Library.create_mg_library`, the Library uses the NDPP
+matrices and fission spectra in preference to the other formulations, and
+takes the multiplicity matrix from the ratio of the two NDPP matrices.
+
 .. _NDPP: https://ndpp.github.io
 
 .. _usersguide_virtual_material:

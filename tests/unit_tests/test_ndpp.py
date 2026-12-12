@@ -6,6 +6,8 @@ already has (elastic, nu-fission, flux). Both kinds of tallies see the same
 events with the same flux estimates, so they must agree to round-off.
 """
 
+import copy
+
 import h5py
 import numpy as np
 import pytest
@@ -300,3 +302,153 @@ def test_ndpp_errors(model, change, message):
         model.tallies.ndpp_library = None
     with pytest.raises(RuntimeError, match=message):
         _run(model)
+
+
+def test_ndpp_mgxs_types():
+    """The NDPP MGXS types build tallies of NDPP scores, which use the
+    tracklength estimator by default and never merge with other tallies"""
+    groups = openmc.mgxs.EnergyGroups(EDGES)
+    mat = openmc.Material()
+
+    scatter = openmc.mgxs.MGXS.get_mgxs(
+        'ndpp nu-scatter matrix', domain=mat, energy_groups=groups)
+    assert scatter.formulation == 'ndpp'
+    assert scatter.mgxs_type == 'ndpp nu-scatter matrix'
+    assert scatter.scores == ['flux', 'ndpp-nu-scatter']
+    assert scatter.tally_keys == ['flux', 'nu-scatter']
+    assert scatter.estimator == 'tracklength'
+    scatter.estimator = 'collision'
+    scatter.estimator = 'analog'
+    scatter.nu = False
+    assert scatter.mgxs_type == 'ndpp scatter matrix'
+    scatter.formulation = 'simple'
+    assert scatter.mgxs_type == 'scatter matrix'
+    assert scatter.estimator == 'analog'
+
+    chi = openmc.mgxs.MGXS.get_mgxs(
+        'ndpp chi-prompt', domain=mat, energy_groups=groups)
+    assert chi.mgxs_type == 'ndpp chi-prompt'
+    assert chi.scores == ['prompt-nu-fission', 'ndpp-prompt-nu-fission']
+    assert chi.estimator == 'tracklength'
+    with pytest.raises(ValueError):
+        chi.estimator = 'analog'
+    chi.formulation = 'simple'
+    assert chi.mgxs_type == 'chi-prompt'
+    assert chi.scores == ['prompt-nu-fission'] * 2
+    assert chi.estimator == 'analog'
+
+    # An NDPP tally does not merge with a tally of other scores
+    ndpp = openmc.Tally()
+    ndpp.scores = ['ndpp-scatter']
+    other = openmc.Tally()
+    other.scores = ['scatter']
+    assert not ndpp.can_merge(other)
+    assert not other.can_merge(ndpp)
+    assert ndpp.can_merge(copy.deepcopy(ndpp))
+
+    # Nor does an NDPP MGXS merge with a MGXS of another formulation
+    simple = openmc.mgxs.ScatterMatrixXS(mat, energy_groups=groups)
+    ndpp = openmc.mgxs.ScatterMatrixXS(mat, energy_groups=groups)
+    ndpp.formulation = 'ndpp'
+    assert not simple.can_merge(ndpp)
+
+
+def test_ndpp_mgxs_library_path(run_in_tmpdir):
+    """A Library passes its NDPP library on to the Tallies"""
+    mat = openmc.Material()
+    mat.add_nuclide('H1', 1.0)
+    sph = openmc.Sphere(r=1.0, boundary_type='vacuum')
+    geometry = openmc.Geometry([openmc.Cell(fill=mat, region=-sph)])
+    lib = openmc.mgxs.Library(geometry)
+    lib.energy_groups = openmc.mgxs.EnergyGroups(EDGES)
+    lib.mgxs_types = ['ndpp scatter matrix']
+    lib.domain_type = 'material'
+    lib.ndpp_library = 'ndpp.h5'
+    lib.build_library()
+
+    tallies = openmc.Tallies()
+    lib.add_to_tallies(tallies)
+    assert tallies.ndpp_library == lib.ndpp_library
+    assert copy.deepcopy(lib).ndpp_library == lib.ndpp_library
+
+    tallies = openmc.Tallies(ndpp_library='other.h5')
+    with pytest.raises(ValueError, match='differs'):
+        lib.add_to_tallies(tallies)
+
+
+@pytest.mark.parametrize('correction', [None, 'P0'])
+def test_ndpp_mgxs(model, correction):
+    """NDPP scattering matrices and fission spectra from an MGXS Library are
+    the NDPP tallies divided by the flux or the fission production"""
+    mat, = model.geometry.get_all_materials().values()
+    order = ORDER if correction is None else 0
+
+    lib = openmc.mgxs.Library(model.geometry)
+    lib.energy_groups = openmc.mgxs.EnergyGroups(EDGES)
+    lib.mgxs_types = ['total', 'nu-transport', 'absorption', 'nu-fission',
+                      'ndpp scatter matrix', 'ndpp nu-scatter matrix',
+                      'ndpp chi', 'ndpp chi-prompt']
+    lib.domain_type = 'material'
+    lib.domains = [mat]
+    lib.correction = correction
+    lib.legendre_order = order
+    lib.ndpp_library = 'ndpp.h5'
+    lib.build_library()
+
+    # Reference tallies: the NDPP scatter rates of the material and the
+    # tracklength flux
+    model.tallies = openmc.Tallies()
+    lib.add_to_tallies(model.tallies)
+    e_filter = openmc.EnergyFilter(EDGES)
+    eout_filter = openmc.EnergyoutFilter(EDGES)
+    ref = openmc.Tally(name='reference ndpp')
+    ref.filters = [e_filter, eout_filter, openmc.LegendreFilter(max(order, 1))]
+    ref.scores = ['ndpp-scatter', 'ndpp-nu-scatter']
+    flux = openmc.Tally(name='reference flux')
+    flux.filters = [e_filter]
+    flux.scores = ['flux']
+    model.tallies.append(ref, merge=False)
+    model.tallies.append(flux, merge=False)
+
+    sp_path = _run(model)
+    with openmc.StatePoint(sp_path) as sp:
+        lib.load_from_statepoint(sp)
+        phi = sp.get_tally(name='reference flux').get_values().ravel()
+        # MGXS are zero in groups without flux
+        inv_phi = np.divide(1.0, phi, out=np.zeros_like(phi), where=phi > 0)
+        expected = {}
+        for score in ('ndpp-scatter', 'ndpp-nu-scatter'):
+            rate = sp.get_tally(name='reference ndpp').get_values(
+                scores=[score]).reshape(G, G, -1)
+            m = rate * inv_phi[:, None, None]
+            if correction == 'P0':
+                # Subtract the P1 rate out of each group from the diagonal
+                m = m[:, :, :1] - np.diag(
+                    rate[:, :, 1].sum(axis=0) * inv_phi)[:, :, None]
+            # MGXS order groups from high to low energy
+            expected[score] = m[::-1, ::-1]
+
+    for mgxs_type, score in (('ndpp scatter matrix', 'ndpp-scatter'),
+                             ('ndpp nu-scatter matrix', 'ndpp-nu-scatter')):
+        xs = lib.get_mgxs(mat, mgxs_type).get_xs()
+        assert xs.reshape(expected[score].shape) == pytest.approx(
+            expected[score], rel=1e-9, abs=1e-14)
+
+    # All fission neutrons are born inside the group structure and the
+    # library's spectra add up to one, so chi is the library's spectrum
+    chi = lib.get_mgxs(mat, 'ndpp chi').get_xs()
+    assert chi == pytest.approx(U235_TOTAL_CHI[::-1], rel=1e-9)
+    chi = lib.get_mgxs(mat, 'ndpp chi-prompt').get_xs()
+    assert chi == pytest.approx(U235_PROMPT_CHI[::-1], rel=1e-9)
+
+    # The MG library uses the NDPP matrices, with a multiplicity matrix from
+    # their ratio
+    mg_lib = lib.create_mg_library(xs_type='macro')
+    xsdata = mg_lib.xsdatas[0]
+    nu = expected['ndpp-nu-scatter']
+    assert xsdata.scatter_matrix[0] == pytest.approx(nu, rel=1e-9, abs=1e-14)
+    scatter = expected['ndpp-scatter'][:, :, 0]
+    nonzero = scatter != 0.0
+    assert xsdata.multiplicity_matrix[0][nonzero] == pytest.approx(
+        nu[:, :, 0][nonzero] / scatter[nonzero], rel=1e-9)
+    assert xsdata.chi[0] == pytest.approx(U235_TOTAL_CHI[::-1], rel=1e-9)
