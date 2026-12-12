@@ -364,6 +364,85 @@ The following tables show all valid scores:
     |                      |probability (IFP) method.                          |
     +----------------------+---------------------------------------------------+
 
+.. _usersguide_ndpp:
+
+-------------------------------
+Scores from Pre-Integrated Data
+-------------------------------
+
+Scattering matrices and fission spectra normally need an analog estimator,
+because the outgoing energy and the scattering cosine are known only after a
+collision has been sampled. Each scattering event then scores to only one
+outgoing group, so these tallies converge slowly. The NDPP_ code instead
+integrates the nuclear data over the outgoing energy and angle ahead of time,
+for one outgoing group structure. With this data, every tally event scores the
+expected contribution to every outgoing group and angular bin at once, and the
+track-length estimator can be used. The scattering matrices converge as quickly
+as a reaction rate does. The method is described in :ref:`methods_ndpp`.
+
+The following scores use this data:
+
+.. table:: **Scores computed from NDPP data**
+
+    +-----------------------+--------------------------------------------------+
+    |Score                  | Description                                      |
+    +=======================+==================================================+
+    |ndpp-scatter           |Scattering rate from each incoming energy to each |
+    |                       |outgoing group, with the Legendre moments or      |
+    |                       |cosine bins of the scattering angle. The same     |
+    |                       |quantity as the ``scatter`` score with an outgoing|
+    |                       |energy filter (and a Legendre or mu filter).      |
+    +-----------------------+--------------------------------------------------+
+    |ndpp-nu-scatter        |As ``ndpp-scatter``, but counting the neutrons    |
+    |                       |produced by scattering, as the ``nu-scatter``     |
+    |                       |score does.                                       |
+    +-----------------------+--------------------------------------------------+
+    |ndpp-nu-fission        |Production of fission neutrons in each outgoing   |
+    |                       |group, from the total fission spectrum. The same  |
+    |                       |quantity as the ``nu-fission`` score with an      |
+    |                       |outgoing energy filter.                           |
+    +-----------------------+--------------------------------------------------+
+    |ndpp-prompt-nu-fission |Production of prompt fission neutrons in each     |
+    |                       |outgoing group, from the prompt fission spectrum. |
+    +-----------------------+--------------------------------------------------+
+
+A tally with these scores needs:
+
+* An NDPP library made for the nuclides and thermal scattering tables of the
+  model, at the temperatures used in the simulation (within the
+  ``temperature_tolerance`` of :class:`openmc.Settings`). Its path is given by
+  the :attr:`openmc.Tallies.ndpp_library` attribute.
+* An :class:`openmc.EnergyoutFilter` with the same group edges as the library.
+* No scores other than these four.
+
+The scattering scores can also have an :class:`openmc.LegendreFilter`, whose
+order may be up to the order of the library, if the library holds Legendre
+moments, or an :class:`openmc.MuFilter` with the library's equal-width cosine
+bins, if it holds histogram data. Without either filter, only the total
+(the P0 moment) is scored. Fission spectrum scores take no angular filter and
+cannot use the analog estimator. Any other filter, such as an
+:class:`openmc.EnergyFilter` for the incoming energy, a
+:class:`openmc.CellFilter` or an :class:`openmc.MaterialFilter`, can be used as
+usual. The track-length estimator is used unless another estimator is
+requested::
+
+    groups = openmc.mgxs.EnergyGroups('MPACT-51')
+    energy = openmc.EnergyFilter(groups.group_edges)
+    energyout = openmc.EnergyoutFilter(groups.group_edges)
+    legendre = openmc.LegendreFilter(2)
+
+    tally = openmc.Tally()
+    tally.filters = [cell_filter, energy, energyout, legendre]
+    tally.scores = ['ndpp-scatter', 'ndpp-nu-scatter']
+
+    model.tallies = openmc.Tallies([tally], ndpp_library='ndpp_mpact51.h5')
+
+The results are arranged as they would be for the ``scatter`` score with the
+same filters. Each bin of the outgoing energy and angular filters is filled
+from the data, and the tally is normalized like any other reaction rate.
+
+.. _NDPP: https://ndpp.github.io
+
 .. _usersguide_virtual_material:
 
 -----------------

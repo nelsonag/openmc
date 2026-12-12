@@ -557,6 +557,10 @@ private:
 
   vector<FilterMatch> filter_matches_;
 
+  //! Scratch space for scoring NDPP tallies, one value per outgoing group and
+  //! angular bin; kept zeroed between scores
+  vector<double> ndpp_buffer_;
+
   vector<TrackStateHistory> tracks_;
 
   vector<NuBank> nu_bank_;
@@ -733,6 +737,9 @@ public:
   // Matches of tallies
   decltype(filter_matches_)& filter_matches() { return filter_matches_; }
   FilterMatch& filter_matches(int i) { return filter_matches_[i]; }
+
+  // Scratch space for NDPP tallies
+  vector<double>& ndpp_buffer() { return ndpp_buffer_; }
 
   // Tracks to output to file
   decltype(tracks_)& tracks() { return tracks_; }

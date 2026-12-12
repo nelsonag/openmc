@@ -6,6 +6,7 @@ from itertools import product
 from math import sqrt, log
 from numbers import Integral, Real
 import operator
+from os import PathLike
 from pathlib import Path
 import warnings
 import lxml.etree as ET
@@ -38,7 +39,7 @@ from openmc.arithmetic import (
 from ._sparse_compat import lil_array
 from ._xml import clean_indentation, get_elem_list, get_text
 from .mixin import IDManagerMixin
-from .utility_funcs import set_xml_input_path
+from .utility_funcs import input_path, set_xml_input_path
 from .mesh import MeshBase
 
 
@@ -3809,13 +3810,36 @@ class Tallies(cv.CheckedList):
     ----------
     tallies : Iterable of openmc.Tally
         Tallies to add to the collection
+    ndpp_library : str or os.PathLike, optional
+        Path to the NDPP library that tallies with NDPP scores (such as
+        ``'ndpp-scatter'``) are computed from
+
+    Attributes
+    ----------
+    ndpp_library : pathlib.Path or None
+        Path to the NDPP library that tallies with NDPP scores (such as
+        ``'ndpp-scatter'``) are computed from. The library is an HDF5 file
+        made by NDPP for the nuclides and thermal scattering tables of the
+        model and for the outgoing energy group structure of the tallies.
 
     """
 
-    def __init__(self, tallies=None):
+    def __init__(self, tallies=None, ndpp_library=None):
         super().__init__(Tally, 'tallies collection')
+        self.ndpp_library = ndpp_library
         if tallies is not None:
             self += tallies
+
+    @property
+    def ndpp_library(self) -> Path | None:
+        return self._ndpp_library
+
+    @ndpp_library.setter
+    def ndpp_library(self, ndpp_library):
+        if ndpp_library is not None:
+            cv.check_type('NDPP library', ndpp_library, (str, PathLike))
+            ndpp_library = input_path(ndpp_library)
+        self._ndpp_library = ndpp_library
 
     def append(self, tally, merge=False):
         """Append tally to collection
@@ -3927,6 +3951,9 @@ class Tallies(cv.CheckedList):
         self._create_filter_subelements(element)
         self._create_tally_subelements(element)
         self._create_derivative_subelements(element)
+        if self.ndpp_library is not None:
+            subelement = ET.SubElement(element, "ndpp_library")
+            subelement.text = str(self.ndpp_library)
 
         # Clean the indentation in the file to be user-readable
         clean_indentation(element)
@@ -3998,7 +4025,8 @@ class Tallies(cv.CheckedList):
             )
             tallies.append(tally)
 
-        return cls(tallies)
+        ndpp_library = get_text(elem, 'ndpp_library')
+        return cls(tallies, ndpp_library=ndpp_library)
 
     @classmethod
     def from_xml(cls, path='tallies.xml'):

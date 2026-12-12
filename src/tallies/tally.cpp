@@ -10,6 +10,7 @@
 #include "openmc/mesh.h"
 #include "openmc/message_passing.h"
 #include "openmc/mgxs_interface.h"
+#include "openmc/ndpp.h"
 #include "openmc/nuclide.h"
 #include "openmc/particle.h"
 #include "openmc/reaction.h"
@@ -681,6 +682,44 @@ void Tally::set_scores(const vector<std::string>& scores)
     scores_.push_back(score);
   }
 
+  // NDPP scores fill every outgoing energy (and angular) bin of the tally at
+  // once from pre-integrated data, so they cannot share a tally with scores
+  // that bin each event by its outgoing energy.
+  ndpp_ = false;
+  bool non_ndpp_present = false;
+  for (int score : scores_) {
+    if (is_ndpp_score(score)) {
+      ndpp_ = true;
+    } else {
+      non_ndpp_present = true;
+    }
+  }
+  if (ndpp_) {
+    if (non_ndpp_present) {
+      fatal_error(fmt::format(
+        "Tally {} mixes NDPP scores with other scores. NDPP scores must be in "
+        "a tally of their own.",
+        id_));
+    }
+
+    // NDPP scores need only pre-collision information, so the outgoing energy
+    // and angular filters do not require an analog estimator. Use the
+    // track-length estimator unless another filter needs a collision.
+    estimator_ = TallyEstimator::TRACKLENGTH;
+    for (auto i_filt : filters_) {
+      switch (model::tally_filters[i_filt]->type()) {
+      case FilterType::SPATIAL_LEGENDRE:
+      case FilterType::ZERNIKE:
+      case FilterType::ZERNIKE_RADIAL:
+      case FilterType::REACTION:
+        estimator_ = TallyEstimator::COLLISION;
+        break;
+      default:
+        break;
+      }
+    }
+  }
+
   // Make sure that no duplicate scores exist.
   for (auto it1 = scores_.begin(); it1 != scores_.end(); ++it1) {
     for (auto it2 = it1 + 1; it2 != scores_.end(); ++it2) {
@@ -1001,6 +1040,12 @@ void read_tallies_xml(pugi::xml_node root)
   // Read data for tally derivatives
   read_tally_derivatives(root);
 
+  // Path to the NDPP library used by NDPP scores
+  if (check_for_node(root, "ndpp_library")) {
+    settings::path_ndpp_library =
+      get_node_value(root, "ndpp_library", false, true);
+  }
+
   // ==========================================================================
   // READ FILTER DATA
 
@@ -1244,6 +1289,8 @@ void free_memory_tally()
   model::time_grid.clear();
 
   model::tally_map.clear();
+
+  free_memory_ndpp();
 }
 
 //==============================================================================
