@@ -177,6 +177,21 @@ public:
 
   int deriv_ {C_NONE}; //!< Index of a TallyDerivative object for diff tallies.
 
+  //! Whether this tally's scores are computed from NDPP data (see ndpp.h). A
+  //! tally with NDPP scores has only NDPP scores.
+  bool ndpp_ {false};
+
+  //! Position in filters() of the angular filter (LegendreFilter or MuFilter)
+  //! whose bins NDPP scores fill, or C_NONE if there is none
+  int ndpp_angle_filter_ {C_NONE};
+
+  //! Number of angular bins NDPP scattering scores fill per outgoing group
+  int ndpp_n_angle_ {1};
+
+  //! Whether NDPP scattering scores sum the library's angular values of each
+  //! outgoing group (histogram data tallied without a mu filter)
+  bool ndpp_sum_angles_ {false};
+
 private:
   //----------------------------------------------------------------------------
   // Private data.

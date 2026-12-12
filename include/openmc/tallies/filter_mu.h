@@ -37,6 +37,7 @@ public:
   //----------------------------------------------------------------------------
   // Accessors
 
+  const vector<double>& bins() const { return bins_; }
   void set_bins(span<double> bins);
 
 protected:

@@ -7,6 +7,7 @@
 #include "openmc/ifp.h"
 #include "openmc/material.h"
 #include "openmc/mgxs_interface.h"
+#include "openmc/ndpp.h"
 #include "openmc/nuclide.h"
 #include "openmc/photon.h"
 #include "openmc/reaction_product.h"
@@ -35,8 +36,25 @@ FilterBinIter::FilterBinIter(const Tally& tally, Particle& p)
 {
   // Find all valid bins in each relevant filter if they have not already been
   // found for this event.
-  for (auto i_filt : tally_.filters()) {
+  for (int i = 0; i < tally_.filters().size(); ++i) {
+    auto i_filt = tally_.filters(i);
     auto& match {filter_matches_[i_filt]};
+
+    // NDPP scores fill every bin of the outgoing energy and angular filters
+    // themselves, so those filters match only their first bin. The match is
+    // left marked as not present so that other tallies sharing the filter
+    // find their own bins.
+    if (tally_.ndpp_ &&
+        (i == tally_.energyout_filter_ || i == tally_.ndpp_angle_filter_)) {
+      match.bins_.clear();
+      match.weights_.clear();
+      match.bins_.push_back(0);
+      match.weights_.push_back(1.0);
+      match.bins_present_ = false;
+      match.i_bin_ = 0;
+      continue;
+    }
+
     if (!match.bins_present_) {
       match.bins_.clear();
       match.weights_.clear();
@@ -588,6 +606,15 @@ void score_general_ce_nonanalog(Particle& p, int i_tally, int start_index,
     double score = 0.0;
 
     switch (score_bin) {
+    case SCORE_NDPP_SCATTER:
+    case SCORE_NDPP_NU_SCATTER:
+    case SCORE_NDPP_NU_FISSION:
+    case SCORE_NDPP_PROMPT_NU_FISSION:
+      // NDPP scores add to every outgoing group (and angular bin) themselves
+      score_ndpp_nonanalog(p, tally, score_bin, score_index, filter_index,
+        filter_weight, i_nuclide, atom_density, flux);
+      continue;
+
     case SCORE_FLUX:
       score = flux;
       break;
@@ -1137,6 +1164,13 @@ void score_general_ce_analog(Particle& p, int i_tally, int start_index,
     double score = 0.0;
 
     switch (score_bin) {
+    case SCORE_NDPP_SCATTER:
+    case SCORE_NDPP_NU_SCATTER:
+      // NDPP scores add to every outgoing group (and angular bin) themselves
+      score_ndpp_analog(p, tally, score_bin, score_index, filter_index,
+        filter_weight, (p.wgt_last() - wgt_absorb) * flux);
+      continue;
+
     case SCORE_FLUX:
       // All events score to a flux bin. We actually use a collision estimator
       // in place of an analog one since there is no way to count 'events'

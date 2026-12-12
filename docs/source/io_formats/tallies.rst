@@ -18,8 +18,8 @@ filters can be used for a tally. The following types of filter are available:
 cell, universe, material, surface, birth region, pre-collision energy,
 post-collision energy, and an arbitrary structured mesh.
 
-The five valid elements in the tallies.xml file are ``<tally>``, ``<filter>``,
-``<mesh>``, ``<derivative>``, and ``<assume_separate>``.
+The six valid elements in the tallies.xml file are ``<tally>``, ``<filter>``,
+``<mesh>``, ``<derivative>``, ``<assume_separate>``, and ``<ndpp_library>``.
 
 .. _tally:
 
@@ -471,3 +471,17 @@ tallies. This element should be followed by "true" or "false".
                spatially separate can lead to incorrect results.
 
   *Default*: false
+
+.. _ndpp_library:
+
+--------------------------
+``<ndpp_library>`` Element
+--------------------------
+
+The ``<ndpp_library>`` element gives the path to an NDPP library, an HDF5 file
+of scattering and fission data integrated over outgoing energy groups ahead of
+time. It is needed by tallies with the ``ndpp-scatter``, ``ndpp-nu-scatter``,
+``ndpp-nu-fission`` or ``ndpp-prompt-nu-fission`` scores (see
+:ref:`usersguide_ndpp`).
+
+  *Default*: None

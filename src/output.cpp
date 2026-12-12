@@ -656,6 +656,10 @@ const std::unordered_map<int, const char*> score_names = {
   {SCORE_IFP_TIME_NUM, "IFP lifetime numerator"},
   {SCORE_IFP_BETA_NUM, "IFP delayed fraction numerator"},
   {SCORE_IFP_DENOM, "IFP common denominator"},
+  {SCORE_NDPP_SCATTER, "NDPP Scattering Rate"},
+  {SCORE_NDPP_NU_SCATTER, "NDPP Scattering Production Rate"},
+  {SCORE_NDPP_NU_FISSION, "NDPP Nu-Fission Rate"},
+  {SCORE_NDPP_PROMPT_NU_FISSION, "NDPP Prompt-Nu-Fission Rate"},
 };
 
 //! Create an ASCII output file showing all tally results.
