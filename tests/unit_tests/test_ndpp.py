@@ -345,6 +345,10 @@ def test_ndpp_mgxs_types():
     assert not ndpp.can_merge(other)
     assert not other.can_merge(ndpp)
     assert ndpp.can_merge(copy.deepcopy(ndpp))
+    nu = openmc.Tally()
+    nu.scores = ['ndpp-nu-scatter']
+    assert ndpp.can_merge(nu)
+    assert ndpp.merge(nu).scores == ['ndpp-scatter', 'ndpp-nu-scatter']
 
     # Nor does an NDPP MGXS merge with a MGXS of another formulation
     simple = openmc.mgxs.ScatterMatrixXS(mat, energy_groups=groups)

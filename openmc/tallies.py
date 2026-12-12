@@ -1199,12 +1199,12 @@ class Tally(IDManagerMixin):
 
         """
 
-        # Scores computed from NDPP pre-integrated data must be in a tally of
-        # their own, so they never merge with any other score
-        if (any(_is_ndpp_score(score) for score in self.scores) or
-                any(_is_ndpp_score(score) for score in other.scores)):
-            if sorted(self.scores) != sorted(other.scores):
-                return False
+        # Scores computed from NDPP pre-integrated data cannot share a tally
+        # with other scores, so they merge only with each other
+        ndpp = {_is_ndpp_score(score)
+                for score in list(self.scores) + list(other.scores)}
+        if len(ndpp) > 1:
+            return False
 
         no_scores_match = True
         all_scores_match = True
