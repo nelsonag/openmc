@@ -12,8 +12,17 @@ import openmc.mgxs
 import openmc.checkvalue as cv
 from openmc.checkvalue import PathLike
 from ..tallies import ESTIMATOR_TYPES
+from ..utility_funcs import input_path
 
 ROOM_TEMPERATURE_KELVIN = 294.0
+
+# Scattering matrix types in the order they are preferred when building an
+# MGXS library, as (scatter, nu-scatter) pairs
+_SCATTER_MATRIX_TYPES = (
+    ('ndpp scatter matrix', 'ndpp nu-scatter matrix'),
+    ('scatter matrix', 'nu-scatter matrix'),
+    ('consistent scatter matrix', 'consistent nu-scatter matrix'),
+)
 
 
 class Library:
@@ -89,6 +98,11 @@ class Library:
     estimator : str or None
         The tally estimator used to compute multi-group cross sections.
         If None, the default for each MGXS type is used.
+    ndpp_library : pathlib.Path or None
+        Path to the NDPP library used by the 'ndpp scatter matrix', 'ndpp
+        nu-scatter matrix', 'ndpp chi' and 'ndpp chi-prompt' types. If set,
+        :meth:`Library.add_to_tallies` copies it to
+        :attr:`openmc.Tallies.ndpp_library`.
     tally_trigger : openmc.Trigger
         An (optional) tally precision trigger given to each tally used to
         compute the cross section
@@ -135,6 +149,7 @@ class Library:
         self._keff = None
         self._sparse = False
         self._estimator = None
+        self._ndpp_library = None
 
         self.name = name
         self.geometry = geometry
@@ -174,6 +189,7 @@ class Library:
             clone._keff = self._keff
             clone._sparse = self.sparse
             clone._estimator = self.estimator
+            clone._ndpp_library = self.ndpp_library
 
             clone._all_mgxs = {}
             for domain in self.domains:
@@ -488,6 +504,17 @@ class Library:
         self._estimator = estimator
 
     @property
+    def ndpp_library(self):
+        return self._ndpp_library
+
+    @ndpp_library.setter
+    def ndpp_library(self, ndpp_library):
+        if ndpp_library is not None:
+            cv.check_type('NDPP library', ndpp_library, (str, os.PathLike))
+            ndpp_library = input_path(ndpp_library)
+        self._ndpp_library = ndpp_library
+
+    @property
     def num_groups(self):
         return self.energy_groups.num_groups
 
@@ -617,6 +644,16 @@ class Library:
         """
 
         cv.check_type('tallies', tallies, openmc.Tallies)
+
+        # Pass along the NDPP library needed by the NDPP-based MGXS types
+        if self.ndpp_library is not None:
+            if tallies.ndpp_library is None:
+                tallies.ndpp_library = self.ndpp_library
+            elif tallies.ndpp_library != self.ndpp_library:
+                raise ValueError(
+                    f'The Library NDPP library "{self.ndpp_library}" differs '
+                    f'from the one already set on the Tallies, '
+                    f'"{tallies.ndpp_library}".')
 
         # Add tallies from each MGXS for each domain and mgxs type
         for domain in self.domains:
@@ -1159,8 +1196,9 @@ class Library:
                                        nuclide=[nuclide],
                                        subdomain=subdomain)
 
-        if 'chi' in self.mgxs_types:
-            mymgxs = self.get_mgxs(domain, 'chi')
+        chi_type = self._first_type('ndpp chi', 'chi')
+        if chi_type is not None:
+            mymgxs = self.get_mgxs(domain, chi_type)
             if apply_domain_chi and nuclide != "total":
                 nuc = "sum"
             else:
@@ -1170,8 +1208,9 @@ class Library:
                                 nuclide=[nuc],
                                 subdomain=subdomain)
 
-        if 'chi-prompt' in self.mgxs_types:
-            mymgxs = self.get_mgxs(domain, 'chi-prompt')
+        chi_type = self._first_type('ndpp chi-prompt', 'chi-prompt')
+        if chi_type is not None:
+            mymgxs = self.get_mgxs(domain, chi_type)
             if apply_domain_chi and nuclide != "total":
                 nuc = "sum"
             else:
@@ -1237,6 +1276,13 @@ class Library:
             xsdata.set_decay_rate_mgxs(mymgxs, temperature=temperature, xs_type=xs_type,
                                        nuclide=[nuclide], subdomain=subdomain)
 
+        # The first formulation for which both a scatter and a nu-scatter
+        # matrix are available
+        scatter_pair = next(
+            ((scatt, nuscatt) for scatt, nuscatt in _SCATTER_MATRIX_TYPES
+             if scatt in self.mgxs_types and nuscatt in self.mgxs_types),
+            None)
+
         # Photon nu-scatter includes both the surviving primary photon and all
         # banked secondary photons. Store this complete production operator as
         # scatter and use a row-constant multiplicity so that multigroup Monte
@@ -1287,23 +1333,9 @@ class Library:
             using_multiplicity = True
 
         # multiplicity will fall back to using scatter and nu-scatter
-        elif 'scatter matrix' in self.mgxs_types and \
-             'nu-scatter matrix' in self.mgxs_types:
-            scatt_mgxs = self.get_mgxs(domain, 'scatter matrix')
-            nuscatt_mgxs = self.get_mgxs(domain, 'nu-scatter matrix')
-            xsdata.set_multiplicity_matrix_mgxs(nuscatt_mgxs, scatt_mgxs,
-                                                temperature=temperature,
-                                                xs_type=xs_type,
-                                                nuclide=[nuclide],
-                                                subdomain=subdomain)
-            using_multiplicity = True
-
-        # multiplicity will fall back to using scatter and nu-scatter
-        elif 'consistent scatter matrix' in self.mgxs_types and \
-             'consistent nu-scatter matrix' in self.mgxs_types:
-            scatt_mgxs = self.get_mgxs(domain, 'consistent scatter matrix')
-            nuscatt_mgxs = \
-                self.get_mgxs(domain, 'consistent nu-scatter matrix')
+        elif scatter_pair is not None:
+            scatt_mgxs = self.get_mgxs(domain, scatter_pair[0])
+            nuscatt_mgxs = self.get_mgxs(domain, scatter_pair[1])
             xsdata.set_multiplicity_matrix_mgxs(nuscatt_mgxs, scatt_mgxs,
                                                 temperature=temperature,
                                                 xs_type=xs_type,
@@ -1314,26 +1346,22 @@ class Library:
         else:
             using_multiplicity = False
 
+        nuscatt_type = self._first_type(
+            *(nuscatt for _, nuscatt in _SCATTER_MATRIX_TYPES))
+        scatt_type = self._first_type(
+            *(scatt for scatt, _ in _SCATTER_MATRIX_TYPES))
+
         if self.particle_type == openmc.ParticleType.PHOTON:
             pass
         elif using_multiplicity:
-            if 'nu-scatter matrix' in self.mgxs_types:
-                nuscatt_mgxs = self.get_mgxs(domain, 'nu-scatter matrix')
-            else:
-                nuscatt_mgxs = \
-                    self.get_mgxs(domain, 'consistent nu-scatter matrix')
+            nuscatt_mgxs = self.get_mgxs(domain, nuscatt_type)
             xsdata.set_scatter_matrix_mgxs(nuscatt_mgxs, temperature=temperature,
                                            xs_type=xs_type,
                                            nuclide=[nuclide],
                                            subdomain=subdomain)
         else:
-            if 'nu-scatter matrix' in self.mgxs_types or \
-                    'consistent nu-scatter matrix' in self.mgxs_types:
-                if 'nu-scatter matrix' in self.mgxs_types:
-                    nuscatt_mgxs = self.get_mgxs(domain, 'nu-scatter matrix')
-                else:
-                    nuscatt_mgxs = \
-                        self.get_mgxs(domain, 'consistent nu-scatter matrix')
+            if nuscatt_type is not None:
+                nuscatt_mgxs = self.get_mgxs(domain, nuscatt_type)
                 xsdata.set_scatter_matrix_mgxs(nuscatt_mgxs, temperature=temperature,
                                                xs_type=xs_type,
                                                nuclide=[nuclide],
@@ -1376,12 +1404,9 @@ class Library:
                       'were not tallied for ' + xsdata_name
                 warn(msg, RuntimeWarning)
 
-                if 'scatter matrix' in self.mgxs_types:
-                    scatt_mgxs = self.get_mgxs(domain, 'scatter matrix')
-                elif 'consistent scatter matrix' in self.mgxs_types:
-                    scatt_mgxs = self.get_mgxs(domain, 'consistent scatter matrix')
-                else:
+                if scatt_type is None:
                     raise ValueError(f'No scatter matrix found for {xsdata_name}.')
+                scatt_mgxs = self.get_mgxs(domain, scatt_type)
 
                 xsdata.set_scatter_matrix_mgxs(scatt_mgxs, temperature=temperature,
                                                xs_type=xs_type,
@@ -1389,6 +1414,10 @@ class Library:
                                                subdomain=subdomain)
 
         return xsdata
+
+    def _first_type(self, *mgxs_types):
+        """Return the first of the given MGXS types in the library, or None"""
+        return next((t for t in mgxs_types if t in self.mgxs_types), None)
 
     def create_mg_library(self, xs_type='macro', xsdata_names=None,
                           apply_domain_chi=False, temperature=ROOM_TEMPERATURE_KELVIN):
@@ -1715,38 +1744,35 @@ class Library:
                 warn('If the "correction" parameter is None, then a '
                      '"total" MGXS type is required.')
 
+        scatt_types = [scatt for scatt, _ in _SCATTER_MATRIX_TYPES]
+        nuscatt_types = [nuscatt for _, nuscatt in _SCATTER_MATRIX_TYPES]
+
         # Check consistency of "nu-transport" and "nu-scatter"
         if 'nu-transport' in self.mgxs_types:
-            if not ('nu-scatter matrix' in self.mgxs_types or
-                    'consistent nu-scatter matrix' in self.mgxs_types):
+            if self._first_type(*nuscatt_types) is None:
                 error_flag = True
                 warn('If a "nu-transport" MGXS type is used then a '
-                     '"nu-scatter matrix" or "consistent nu-scatter matrix" '
-                     'must also be used.')
+                     '"nu-scatter matrix", "ndpp nu-scatter matrix" or '
+                     '"consistent nu-scatter matrix" must also be used.')
         elif 'transport' in self.mgxs_types:
-            if not ('scatter matrix' in self.mgxs_types or
-                    'consistent scatter matrix' in self.mgxs_types):
+            if self._first_type(*scatt_types) is None:
                 error_flag = True
                 warn('If a "transport" MGXS type is used then a '
-                     '"scatter matrix" or "consistent scatter matrix" '
-                     'must also be used.')
+                     '"scatter matrix", "ndpp scatter matrix" or '
+                     '"consistent scatter matrix" must also be used.')
 
         # Make sure there is some kind of a scattering matrix data
-        if 'nu-scatter matrix' not in self.mgxs_types and \
-            'consistent nu-scatter matrix' not in self.mgxs_types and \
-            'scatter matrix' not in self.mgxs_types and \
-                'consistent scatter matrix' not in self.mgxs_types:
+        if self._first_type(*scatt_types, *nuscatt_types) is None:
             error_flag = True
-            warn('A "nu-scatter matrix", "consistent nu-scatter matrix", '
-                 '"scatter matrix", or "consistent scatter matrix" MGXS '
+            warn('A "nu-scatter matrix", "ndpp nu-scatter matrix", '
+                 '"consistent nu-scatter matrix", "scatter matrix", '
+                 '"ndpp scatter matrix" or "consistent scatter matrix" MGXS '
                  'type is required.')
 
         # Make sure there is some kind of a scattering multiplicity matrix data
-        if 'multiplicity matrix' not in self.mgxs_types and \
-            ('scatter matrix' not in self.mgxs_types or
-             'nu-scatter matrix' not in self.mgxs_types) and\
-            ('consistent scatter matrix' not in self.mgxs_types or
-             'consistent nu-scatter matrix' not in self.mgxs_types):
+        if 'multiplicity matrix' not in self.mgxs_types and not any(
+                scatt in self.mgxs_types and nuscatt in self.mgxs_types
+                for scatt, nuscatt in _SCATTER_MATRIX_TYPES):
             warn('A "multiplicity matrix" or both a "scatter" and "nu-scatter" '
                  'matrix MGXS type(s) should be provided.')
 

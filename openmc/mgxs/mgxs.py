@@ -35,8 +35,12 @@ MGXS_TYPES = (
     'scatter probability matrix',
     'consistent scatter matrix',
     'consistent nu-scatter matrix',
+    'ndpp scatter matrix',
+    'ndpp nu-scatter matrix',
     'chi',
     'chi-prompt',
+    'ndpp chi',
+    'ndpp chi-prompt',
     'inverse-velocity',
     'prompt-nu-fission',
     'prompt-nu-fission matrix',
@@ -845,12 +849,24 @@ class MGXS:
         elif mgxs_type == 'consistent nu-scatter matrix':
             mgxs = ScatterMatrixXS(domain, domain_type, energy_groups, nu=True)
             mgxs.formulation = 'consistent'
+        elif mgxs_type == 'ndpp scatter matrix':
+            mgxs = ScatterMatrixXS(domain, domain_type, energy_groups)
+            mgxs.formulation = 'ndpp'
+        elif mgxs_type == 'ndpp nu-scatter matrix':
+            mgxs = ScatterMatrixXS(domain, domain_type, energy_groups, nu=True)
+            mgxs.formulation = 'ndpp'
         elif mgxs_type == 'nu-fission matrix':
             mgxs = NuFissionMatrixXS(domain, domain_type, energy_groups)
         elif mgxs_type == 'chi':
             mgxs = Chi(domain, domain_type, energy_groups)
         elif mgxs_type == 'chi-prompt':
             mgxs = Chi(domain, domain_type, energy_groups, prompt=True)
+        elif mgxs_type == 'ndpp chi':
+            mgxs = Chi(domain, domain_type, energy_groups)
+            mgxs.formulation = 'ndpp'
+        elif mgxs_type == 'ndpp chi-prompt':
+            mgxs = Chi(domain, domain_type, energy_groups, prompt=True)
+            mgxs.formulation = 'ndpp'
         elif mgxs_type == 'inverse-velocity':
             mgxs = InverseVelocity(domain, domain_type, energy_groups)
         elif mgxs_type == 'prompt-nu-fission':
@@ -1677,6 +1693,9 @@ class MGXS:
 
         # Compare reaction type, energy groups, nuclides, domain type
         if self.rxn_type != other.rxn_type:
+            return False
+        elif (getattr(self, 'formulation', None) !=
+              getattr(other, 'formulation', None)):
             return False
         elif not self.energy_groups.can_merge(other.energy_groups):
             return False
@@ -3944,6 +3963,19 @@ class ScatterMatrixXS(MatrixMGXS):
        \sigma_{s,\ell,g'\rightarrow g} = \upsilon_{g'\rightarrow g} \times
        \sigma_s (r, E) \times P_{s,\ell,g'\rightarrow g}
 
+    A third form is computed when the `formulation` property is set to
+    'ndpp'. The reaction rate :math:`\langle \sigma_{s,\ell,g'\rightarrow
+    g} \phi \rangle` is then tallied with the 'ndpp-scatter' (or
+    'ndpp-nu-scatter') score, which uses group-to-group scattering moments
+    pre-integrated by NDPP instead of sampling outgoing energies and angles
+    (see :ref:`usersguide_ndpp`). Since every collision, or every track,
+    contributes to every outgoing group and moment, the statistical
+    uncertainty is much lower than that of the 'simple' formulation. The
+    NDPP library is given with :attr:`openmc.Tallies.ndpp_library` (or
+    :attr:`openmc.mgxs.Library.ndpp_library`), and its group structure must
+    match `energy_groups`. The flux and the reaction rate both use the
+    tracklength estimator by default.
+
     Parameters
     ----------
     domain : openmc.Material or openmc.Cell or openmc.Universe or openmc.RegularMesh
@@ -3969,7 +4001,7 @@ class ScatterMatrixXS(MatrixMGXS):
 
     Attributes
     ----------
-    formulation : 'simple' or 'consistent'
+    formulation : {'simple', 'consistent', 'ndpp'}
         The calculation approach to use ('simple' by default). The 'simple'
         formulation simply divides the group-to-group scattering rates by
         the groupwise flux, each computed from analog tally estimators. The
@@ -3978,7 +4010,10 @@ class ScatterMatrixXS(MatrixMGXS):
         from tracklength tallies and the latter computed from analog tallies.
         The 'consistent' formulation is designed to better conserve reaction
         rate balance with the total and absorption cross sections computed
-        using tracklength tally estimators.
+        using tracklength tally estimators. The 'ndpp' formulation divides
+        group-to-group scattering rates computed from NDPP pre-integrated
+        data by the groupwise flux, both with the tracklength estimator by
+        default ('collision' and 'analog' may also be chosen).
     correction : 'P0' or None
         Apply the P0 correction to scattering matrices if set to 'P0'; this is
         used only if :attr:`ScatterMatrixXS.scatter_format` is 'legendre'
@@ -4107,21 +4142,27 @@ class ScatterMatrixXS(MatrixMGXS):
 
     @formulation.setter
     def formulation(self, formulation):
-        cv.check_value('formulation', formulation, ('simple', 'consistent'))
+        cv.check_value('formulation', formulation,
+                       ('simple', 'consistent', 'ndpp'))
         self._formulation = formulation
 
         if self.formulation == 'simple':
             self._valid_estimators = ['analog']
-            if not self.nu:
-                self._mgxs_type = 'scatter matrix'
-            else:
-                self._mgxs_type = 'nu-scatter matrix'
+            self._estimator = 'analog'
+        elif self.formulation == 'ndpp':
+            self._valid_estimators = ['tracklength', 'collision', 'analog']
+            self._estimator = 'tracklength'
         else:
             self._valid_estimators = ['tracklength']
-            if not self.nu:
-                self._mgxs_type = 'consistent scatter matrix'
-            else:
-                self._mgxs_type = 'consistent nu-scatter matrix'
+        self._set_mgxs_type()
+
+    def _set_mgxs_type(self):
+        """Set the MGXS type name from the formulation and nu"""
+        name = 'nu-scatter matrix' if self.nu else 'scatter matrix'
+        if self.formulation == 'simple':
+            self._mgxs_type = name
+        else:
+            self._mgxs_type = f'{self.formulation} {name}'
 
     @property
     def correction(self):
@@ -4198,27 +4239,17 @@ class ScatterMatrixXS(MatrixMGXS):
     def nu(self, nu):
         cv.check_type('nu', nu, bool)
         self._nu = nu
-
-        if self.formulation == 'simple':
-            if not nu:
-                self._rxn_type = 'scatter'
-                self._mgxs_type = 'scatter matrix'
-            else:
-                self._rxn_type = 'nu-scatter'
-                self._mgxs_type = 'nu-scatter matrix'
-        else:
-            if not nu:
-                self._rxn_type = 'scatter'
-                self._mgxs_type = 'consistent scatter matrix'
-            else:
-                self._rxn_type = 'nu-scatter'
-                self._mgxs_type = 'consistent nu-scatter matrix'
+        self._rxn_type = 'nu-scatter' if nu else 'scatter'
+        self._set_mgxs_type()
 
     @property
     def scores(self):
 
         if self.formulation == 'simple':
             scores = ['flux', self.rxn_type]
+
+        elif self.formulation == 'ndpp':
+            scores = ['flux', f'ndpp-{self.rxn_type}']
 
         else:
             # Add scores for groupwise scattering cross section
@@ -4244,6 +4275,8 @@ class ScatterMatrixXS(MatrixMGXS):
     def tally_keys(self):
         if self.formulation == 'simple':
             return super().tally_keys
+        elif self.formulation == 'ndpp':
+            return ['flux', self.rxn_type]
         else:
             # Add keys for groupwise scattering cross section
             tally_keys = ['flux (tracklength)', 'scatter']
@@ -4263,7 +4296,7 @@ class ScatterMatrixXS(MatrixMGXS):
 
     @property
     def estimator(self):
-        if self.formulation == 'simple':
+        if self.formulation in ('simple', 'ndpp'):
             return self._estimator
         else:
             # Add estimators for groupwise scattering cross section
@@ -4282,9 +4315,13 @@ class ScatterMatrixXS(MatrixMGXS):
 
             return estimators
 
+    @estimator.setter
+    def estimator(self, estimator):
+        MGXS.estimator.fset(self, estimator)
+
     @property
     def filters(self):
-        if self.formulation == 'simple':
+        if self.formulation in ('simple', 'ndpp'):
             group_edges = self.energy_groups.group_edges
             energy = openmc.EnergyFilter(group_edges)
             energyout = openmc.EnergyoutFilter(group_edges)
@@ -4334,7 +4371,7 @@ class ScatterMatrixXS(MatrixMGXS):
 
         if self._rxn_rate_tally is None:
 
-            if self.formulation == 'simple':
+            if self.formulation in ('simple', 'ndpp'):
                 if self.scatter_format == SCATTER_LEGENDRE:
                     # If using P0 correction subtract P1 scatter from the diag.
                     if self.correction == 'P0' and self.legendre_order == 0:
@@ -4393,7 +4430,7 @@ class ScatterMatrixXS(MatrixMGXS):
                 raise ValueError(msg)
 
             # Use super class method
-            if self.formulation == 'simple':
+            if self.formulation in ('simple', 'ndpp'):
                 self._xs_tally = MGXS.xs_tally.fget(self)
 
             else:
@@ -5551,6 +5588,14 @@ class Chi(MGXS):
     outgoing energy spectrum of prompt neutrons). This is accomplished by
     setting the :attr:`Chi.prompt` attribute to `True`.
 
+    When the :attr:`Chi.formulation` attribute is set to 'ndpp', the outgoing
+    spectrum :math:`\langle \nu\sigma_{f,g' \rightarrow g} \phi \rangle` is
+    tallied with the 'ndpp-nu-fission' (or 'ndpp-prompt-nu-fission') score,
+    which uses fission spectra pre-integrated by NDPP instead of the analog
+    outgoing energies of sampled fission neutrons (see
+    :ref:`usersguide_ndpp`). Both tallies then use the tracklength estimator
+    by default.
+
     Parameters
     ----------
     domain : openmc.Material or openmc.Cell or openmc.Universe or openmc.RegularMesh
@@ -5582,6 +5627,12 @@ class Chi(MGXS):
         Reaction type (e.g., 'total', 'nu-fission', etc.)
     prompt : bool
         If true, computes cross sections which only includes prompt neutrons
+    formulation : {'simple', 'ndpp'}
+        The calculation approach to use ('simple' by default). The 'simple'
+        formulation tallies the outgoing spectrum of sampled fission neutrons
+        with the analog estimator. The 'ndpp' formulation tallies it from
+        NDPP pre-integrated fission spectra with the tracklength estimator by
+        default ('collision' may also be chosen).
     by_nuclide : bool
         If true, computes cross sections for each nuclide in domain
     domain : openmc.Material or openmc.Cell or openmc.Universe or openmc.RegularMesh
@@ -5604,8 +5655,10 @@ class Chi(MGXS):
     tally_keys : list of str
         The keys into the tallies dictionary for each tally used to compute
         the multi-group cross section
-    estimator : 'analog'
-        The tally estimator used to compute the multi-group cross section
+    estimator : {'analog', 'tracklength', 'collision'}
+        The tally estimator used to compute the multi-group cross section;
+        only 'analog' is valid for the 'simple' formulation, and only
+        'tracklength' and 'collision' for the 'ndpp' formulation
     tallies : dict
         OpenMC tallies needed to compute the multi-group cross section. The keys
         are strings listed in the :attr:`Chi.tally_keys` property and values are
@@ -5655,6 +5708,7 @@ class Chi(MGXS):
                  num_azimuthal=1):
         super().__init__(domain, domain_type, energy_groups, by_nuclide, name,
                          num_polar, num_azimuthal)
+        self._formulation = 'simple'
         self._estimator = 'analog'
         self._valid_estimators = ['analog']
         self.prompt = prompt
@@ -5662,7 +5716,32 @@ class Chi(MGXS):
     def __deepcopy__(self, memo):
         clone = super().__deepcopy__(memo)
         clone._prompt = self.prompt
+        clone._formulation = self.formulation
         return clone
+
+    @property
+    def formulation(self):
+        return self._formulation
+
+    @formulation.setter
+    def formulation(self, formulation):
+        cv.check_value('formulation', formulation, ('simple', 'ndpp'))
+        self._formulation = formulation
+        if formulation == 'simple':
+            self._valid_estimators = ['analog']
+            self._estimator = 'analog'
+        else:
+            self._valid_estimators = ['tracklength', 'collision']
+            self._estimator = 'tracklength'
+        self._set_mgxs_type()
+
+    def _set_mgxs_type(self):
+        """Set the MGXS type name from the formulation and prompt"""
+        name = 'chi-prompt' if self.prompt else 'chi'
+        if self.formulation == 'simple':
+            self._mgxs_type = name
+        else:
+            self._mgxs_type = f'{self.formulation} {name}'
 
     @property
     def prompt(self):
@@ -5672,12 +5751,8 @@ class Chi(MGXS):
     def prompt(self, prompt):
         cv.check_type('prompt', prompt, bool)
         self._prompt = prompt
-        if not self.prompt:
-            self._rxn_type = 'chi'
-            self._mgxs_type = 'chi'
-        else:
-            self._rxn_type = 'chi-prompt'
-            self._mgxs_type = 'chi-prompt'
+        self._rxn_type = 'chi-prompt' if prompt else 'chi'
+        self._set_mgxs_type()
 
     @property
     def _dont_squeeze(self):
@@ -5691,10 +5766,11 @@ class Chi(MGXS):
 
     @property
     def scores(self):
-        if not self.prompt:
-            return ['nu-fission', 'nu-fission']
+        score = 'prompt-nu-fission' if self.prompt else 'nu-fission'
+        if self.formulation == 'ndpp':
+            return [score, f'ndpp-{score}']
         else:
-            return ['prompt-nu-fission', 'prompt-nu-fission']
+            return [score, score]
 
     @property
     def filters(self):

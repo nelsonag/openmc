@@ -60,6 +60,11 @@ _FILTER_CLASSES = (Filter, CrossFilter, AggregateFilter)
 ESTIMATOR_TYPES = {'tracklength', 'collision', 'analog'}
 
 
+def _is_ndpp_score(score):
+    """Return whether a score is computed from NDPP pre-integrated data"""
+    return isinstance(score, str) and score.startswith('ndpp-')
+
+
 class Tally(IDManagerMixin):
     """A tally defined by a set of scores that are accumulated for a list of
     nuclides given a set of filters.
@@ -1193,6 +1198,13 @@ class Tally(IDManagerMixin):
             Tally to check for mergeable scores
 
         """
+
+        # Scores computed from NDPP pre-integrated data must be in a tally of
+        # their own, so they never merge with any other score
+        if (any(_is_ndpp_score(score) for score in self.scores) or
+                any(_is_ndpp_score(score) for score in other.scores)):
+            if sorted(self.scores) != sorted(other.scores):
+                return False
 
         no_scores_match = True
         all_scores_match = True
