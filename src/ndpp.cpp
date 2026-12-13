@@ -687,13 +687,15 @@ DeferredSink deferred_sink(Tally& tally, int score_index, int64_t filter_index)
 // A particle's energy only changes at collisions, so between two collisions
 // everything an event adds to the deferred weights is fixed except a scalar:
 // the grid positions, cross sections and atom densities depend only on the
-// energy, the tally bin, the material and its temperature, while the flux
+// energy, the tally bin, the material and its temperature (except for
+// cross sections that are sampled, see NuclideState), while the flux
 // (track length times weight) varies. Each thread therefore keeps, for the
 // energy it is currently scoring, a short list of the distinct (tally, score,
 // filter bin, nuclide, material, temperature, density) combinations it has
-// seen. The first event of a combination does the work of finding what each
-// matrix gets per unit flux; later events only add their flux to it. The
-// list is flushed into the deferred weights when the energy changes and
+// seen (and, for nuclides whose cross sections are sampled, the cross
+// sections used). The first event of a combination does the work of finding
+// what each matrix gets per unit flux; later events only add their flux to it.
+// The list is flushed into the deferred weights when the energy changes and
 // before the weights are applied at the end of a batch.
 //==============================================================================
 
@@ -715,10 +717,34 @@ struct FlightEntry {
   double sqrtkT;
   double density_mult;
   DeferredSink sink;
-  double flux;    //!< Sum of flux times filter weight over its events
-  int first_term; //!< Start of its terms in FlightBuffer::terms
-  int n_terms;    //!< Number of terms
-  int first_temp; //!< Start of its nuclides' temperatures in temps, if kept
+  double flux;     //!< Sum of flux times filter weight over its events
+  int first_term;  //!< Start of its terms in FlightBuffer::terms
+  int n_terms;     //!< Number of terms
+  int first_state; //!< Start of its nuclides' states in FlightBuffer::states
+  int n_states;    //!< Number of nuclide states
+};
+
+//! The cross sections an event used for a nuclide whose cross sections at a
+//! given energy are sampled: from probability tables in the unresolved
+//! resonance range, or at a sampled temperature when temperatures are
+//! interpolated. Such a nuclide's cross sections can differ between two
+//! events at the same energy (they are sampled again when a particle comes
+//! back to a material without a collision), so events only share an entry
+//! if they used the same ones.
+struct NuclideState {
+  int nuclide;
+  int index_temp;
+  double elastic;
+  double thermal;
+  double fission;
+  double nu_fission;
+
+  bool matches(const NuclideMicroXS& micro) const
+  {
+    return micro.index_temp == index_temp && micro.elastic == elastic &&
+           micro.thermal == thermal && micro.fission == fission &&
+           micro.nu_fission == nu_fission;
+  }
 };
 
 struct FlightBuffer;
@@ -734,10 +760,7 @@ struct FlightBuffer {
   int generation {-1};
   vector<FlightEntry> entries;
   vector<FlightTerm> terms;
-  //! Temperature index of each nuclide of each entry when temperatures are
-  //! sampled by interpolation (the cross sections of a nuclide are then
-  //! evaluated at either temperature, so entries must match on them too)
-  vector<int> temps;
+  vector<NuclideState> states;
 
   FlightBuffer()
   {
@@ -767,7 +790,7 @@ struct FlightBuffer {
     }
     entries.clear();
     terms.clear();
-    temps.clear();
+    states.clear();
   }
 };
 
@@ -787,13 +810,6 @@ struct RecordingSink {
     terms.push_back({&matrix, weight, i, f});
   }
 };
-
-//! Temperature index of a nuclide's cross sections at the particle's last
-//! evaluation
-int nuclide_temp(Particle& p, int i_nuclide)
-{
-  return p.neutron_xs(i_nuclide).index_temp;
-}
 
 //! Add a row of a matrix, times a weight, to every outgoing group and angular
 //! bin of a tally's results, through add(filter index, score index, value)
@@ -1175,7 +1191,7 @@ void score_ndpp_nonanalog(Particle& p, Tally& tally, int score_bin,
   // The nuclides whose data the event uses
   const Material* mat =
     material != MATERIAL_VOID ? model::materials[material].get() : nullptr;
-  bool keep_temps =
+  bool sampled_temps =
     settings::temperature_method == TemperatureMethod::INTERPOLATION;
   auto nuclide = [&](int k) {
     return i_nuclide >= 0 ? i_nuclide : mat->nuclide_[k];
@@ -1192,13 +1208,13 @@ void score_ndpp_nonanalog(Particle& p, Tally& tally, int score_bin,
         e.material != material || e.sqrtkT != sqrtkT ||
         e.density_mult != density_mult)
       continue;
-    if (keep_temps) {
-      bool same = true;
-      for (int k = 0; k < n_nuclides && same; ++k)
-        same = buf.temps[e.first_temp + k] == nuclide_temp(p, nuclide(k));
-      if (!same)
-        continue;
+    bool same = true;
+    for (int k = e.first_state; k < e.first_state + e.n_states && same; ++k) {
+      const auto& state = buf.states[k];
+      same = state.matches(p.neutron_xs(state.nuclide));
     }
+    if (!same)
+      continue;
     e.flux += flux * filter_weight;
     return;
   }
@@ -1207,7 +1223,7 @@ void score_ndpp_nonanalog(Particle& p, Tally& tally, int score_bin,
   FlightEntry e {&tally, score_index, filter_index, i_nuclide, material, sqrtkT,
     density_mult, deferred_sink(tally, score_index, filter_index),
     flux * filter_weight, static_cast<int>(buf.terms.size()), 0,
-    static_cast<int>(buf.temps.size())};
+    static_cast<int>(buf.states.size()), 0};
   bool nu = score_bin == SCORE_NDPP_NU_SCATTER;
   RecordingSink sink {buf.terms};
   for (int k = 0; k < n_nuclides; ++k) {
@@ -1219,10 +1235,14 @@ void score_ndpp_nonanalog(Particle& p, Tally& tally, int score_bin,
     } else {
       add_nuclide_scatter(p, j_nuclide, density, nu, sink);
     }
-    if (keep_temps)
-      buf.temps.push_back(nuclide_temp(p, j_nuclide));
+    const auto& micro = p.neutron_xs(j_nuclide);
+    if (sampled_temps || micro.use_ptable) {
+      buf.states.push_back({j_nuclide, micro.index_temp, micro.elastic,
+        micro.thermal, micro.fission, micro.nu_fission});
+    }
   }
   e.n_terms = buf.terms.size() - e.first_term;
+  e.n_states = buf.states.size() - e.first_state;
   buf.entries.push_back(e);
 }
 
