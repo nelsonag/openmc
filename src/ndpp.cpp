@@ -98,8 +98,8 @@ NdppMatrix::NdppMatrix(hid_t group, const std::string& energy_name,
   }
 }
 
-bool NdppMatrix::locate(
-  double E, bool threshold, std::size_t& i, double& f) const
+bool NdppMatrix::locate(double E, bool threshold, std::size_t& i, double& f,
+  int i_temp, int i_grid) const
 {
   auto n = energy_.size();
   if (n == 0)
@@ -111,14 +111,53 @@ bool NdppMatrix::locate(
       return false;
     i = 0;
     f = 0.0;
+    return true;
   } else if (E >= energy_.back()) {
     i = n - 1;
     f = 0.0;
-  } else {
-    i = lower_bound_index(energy_.begin(), energy_.end(), E);
-    f = (E - energy_[i]) / (energy_[i + 1] - energy_[i]);
+    return true;
   }
+
+  // The interval is the last grid point below E, as lower_bound_index gives
+  auto first = energy_.begin();
+  auto last = energy_.end();
+  if (i_temp >= 0 && i_temp < grid_map_.size() && i_grid >= 0) {
+    // E lies in the nuclide's grid interval i_grid, so the matrix interval
+    // lies between the matrix points at or below the interval's two ends.
+    // Check that E is within the points found before narrowing the search,
+    // since the nuclide's grid index may not be for this energy.
+    const auto& map = grid_map_[i_temp];
+    if (i_grid + 1 < map.size()) {
+      std::size_t lo = map[i_grid];
+      std::size_t hi = std::min<std::size_t>(map[i_grid + 1] + 1, n - 1);
+      if (energy_[lo] < E && E <= energy_[hi]) {
+        first = energy_.begin() + lo;
+        last = energy_.begin() + hi + 1;
+      }
+    }
+  }
+  i = std::lower_bound(first, last, E) - energy_.begin() - 1;
+  f = (E - energy_[i]) / (energy_[i + 1] - energy_[i]);
   return true;
+}
+
+void NdppMatrix::map_grid(int i_temp, const vector<double>& grid)
+{
+  if (empty())
+    return;
+  if (grid_map_.size() <= i_temp)
+    grid_map_.resize(i_temp + 1);
+  auto& map = grid_map_[i_temp];
+  map.resize(grid.size());
+
+  // Both grids are sorted, so walk them together
+  int n = energy_.size();
+  int k = 0;
+  for (std::size_t j = 0; j < grid.size(); ++j) {
+    while (k + 1 < n && energy_[k + 1] <= grid[j])
+      ++k;
+    map[j] = k;
+  }
 }
 
 //==============================================================================
@@ -341,9 +380,25 @@ void check_ndpp_tally(Tally& tally)
   }
 }
 
+//! Where the cross section lookup of a nuclide found an energy on the
+//! nuclide's grid, to start the search of an NDPP matrix's grid from
+struct GridHint {
+  int i_temp {-1}; //!< Temperature index of the cross sections, or -1
+  int i_grid {-1}; //!< Grid interval at that temperature, or -1
+};
+
+//! The grid position of a nuclide's cached cross sections, if they were
+//! evaluated at energy E
+GridHint grid_hint(const NuclideMicroXS& micro, double E)
+{
+  if (micro.last_E != E)
+    return {};
+  return {micro.index_temp, micro.index_grid};
+}
+
 //! Add the scattering data of one nuclide at the particle's pre-collision
-//! energy to a sink, called as sink(matrix, E, weight, threshold) for each
-//! matrix that contributes
+//! energy to a sink, called as sink(matrix, E, weight, threshold, hint) for
+//! each matrix that contributes
 template<typename Sink>
 void add_nuclide_scatter(
   Particle& p, int i_nuclide, double weight, bool nu, Sink& sink)
@@ -362,19 +417,20 @@ void add_nuclide_scatter(
   if (micro.index_sab != C_NONE && micro.thermal > 0.0) {
     const auto& sab = *data::ndpp_thermal[micro.index_sab];
     int t = sab.temperature_index(micro.index_temp_sab, kT);
-    sink(sab.elastic_[t], E, weight * micro.thermal, false);
+    sink(sab.elastic_[t], E, weight * micro.thermal, false, GridHint {});
     free_elastic -= micro.thermal;
   }
 
+  GridHint hint = grid_hint(micro, E);
   if (free_elastic > 0.0) {
     int t = table.temperature_index(micro.index_temp, kT);
-    sink(table.elastic_[t], E, weight * free_elastic, false);
+    sink(table.elastic_[t], E, weight * free_elastic, false, hint);
   }
 
   // The inelastic data already includes the cross sections
   const auto& inelastic = nu ? table.nu_inelastic_ : table.inelastic_;
   if (!inelastic.empty())
-    sink(inelastic, E, weight, true);
+    sink(inelastic, E, weight, true, hint);
 }
 
 //! Add the fission neutron production of one nuclide, distributed over the
@@ -392,11 +448,13 @@ void add_nuclide_chi(
   double E = p.E_last();
   const auto& micro = p.neutron_xs(i_nuclide);
   int t = table.temperature_index(micro.index_temp, p.sqrtkT() * p.sqrtkT());
+  GridHint hint = grid_hint(micro, E);
   if (score_bin == SCORE_NDPP_NU_FISSION) {
-    sink(table.total_chi_[t], E, weight * micro.nu_fission, false);
+    sink(table.total_chi_[t], E, weight * micro.nu_fission, false, hint);
   } else {
     double nu_prompt = nuc.nu(E, ReactionProduct::EmissionMode::prompt);
-    sink(table.prompt_chi_[t], E, weight * micro.fission * nu_prompt, false);
+    sink(
+      table.prompt_chi_[t], E, weight * micro.fission * nu_prompt, false, hint);
   }
 }
 
@@ -525,12 +583,13 @@ struct DeferredSink {
   int64_t block_base; //!< Index of the (key, score) blocks
   int ebin;           //!< Incoming energy bin of the event
 
-  void operator()(
-    const NdppMatrix& matrix, double E, double weight, bool threshold)
+  void operator()(const NdppMatrix& matrix, double E, double weight,
+    bool threshold, GridHint hint)
   {
     std::size_t i;
     double f;
-    if (weight == 0.0 || !matrix.locate(E, threshold, i, f))
+    if (weight == 0.0 ||
+        !matrix.locate(E, threshold, i, f, hint.i_temp, hint.i_grid))
       return;
     const auto& lay = d.layouts[matrix.id_];
     int64_t idx = lay.offset[ebin] + (static_cast<int64_t>(i) - lay.i_lo[ebin]);
@@ -762,6 +821,26 @@ void read_ndpp_data(int n_keep)
   }
   file_close(file_id);
   data::ndpp_n_angle = n_keep;
+
+  // Map each nuclide's energy grid at each temperature onto the grids of the
+  // matrices used at that temperature, so scoring can start its search from
+  // the grid index the cross section lookup found. Thermal scattering tables
+  // have no grid of their own and are searched in full.
+  for (int i = 0; i < data::nuclides.size(); ++i) {
+    const auto& nuc = *data::nuclides[i];
+    auto& table = *data::ndpp_nuclides[i];
+    for (int i_temp = 0; i_temp < nuc.grid_.size(); ++i_temp) {
+      const auto& grid = nuc.grid_[i_temp].energy;
+      int t = table.temperature_index(i_temp, nuc.kTs_[i_temp]);
+      table.elastic_[t].map_grid(i_temp, grid);
+      table.inelastic_.map_grid(i_temp, grid);
+      table.nu_inelastic_.map_grid(i_temp, grid);
+      if (t < table.total_chi_.size())
+        table.total_chi_[t].map_grid(i_temp, grid);
+      if (t < table.prompt_chi_.size())
+        table.prompt_chi_[t].map_grid(i_temp, grid);
+    }
+  }
 
   // Number every matrix, for the deferred weights
   data::ndpp_matrices.clear();

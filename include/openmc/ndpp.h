@@ -84,8 +84,24 @@ public:
   //! \param[in] threshold Whether energies below the grid get no data
   //! \param[out] i Index of the lower grid point
   //! \param[out] f Interpolation factor toward the upper grid point
+  //! \param[in] i_temp Temperature index of the nuclide's cross sections at
+  //!   E, or -1 if unknown
+  //! \param[in] i_grid Index of the nuclide's energy grid interval holding E
+  //!   at temperature i_temp, or -1 if unknown
   //! \return Whether there is data at E
-  bool locate(double E, bool threshold, std::size_t& i, double& f) const;
+  //
+  //! When the nuclide's grid interval is given and a map to this matrix's
+  //! grid was built for its temperature (see map_grid), the search is limited
+  //! to the few matrix grid points that interval overlaps.
+  bool locate(double E, bool threshold, std::size_t& i, double& f,
+    int i_temp = -1, int i_grid = -1) const;
+
+  //! Map a nuclide's energy grid onto this matrix's grid, so that locate can
+  //! start from the nuclide's grid index that the cross section lookup found
+  //
+  //! \param[in] i_temp Temperature index of the nuclide's grid
+  //! \param[in] grid The nuclide's energy grid at that temperature in [eV]
+  void map_grid(int i_temp, const vector<double>& grid);
 
   //! Whether the matrix holds any data
   bool empty() const { return energy_.empty(); }
@@ -100,6 +116,11 @@ public:
   vector<double> data_;    //!< Stored values, flattened
   int n_angle_ {1};        //!< Number of angular values per outgoing group
   int id_ {-1}; //!< Index in data::ndpp_matrices, or -1 if not numbered
+
+  //! For each temperature index of the nuclide's cross sections, the index
+  //! of the last point of energy_ at or below each point of the nuclide's
+  //! energy grid (empty for temperatures that do not use this matrix)
+  vector<vector<int>> grid_map_;
 };
 
 //==============================================================================
