@@ -162,10 +162,28 @@ def _run(model):
     return model.run(**kwargs)
 
 
-@pytest.mark.parametrize('estimator, event_based', [
-    ('tracklength', False), ('collision', False), ('tracklength', True)])
-def test_ndpp_scores(model, estimator, event_based):
+def _split_cells(model):
+    """Split the sphere into shells of the same material, so that a flight
+    crosses several cells at one energy"""
+    cell, = model.geometry.root_universe.cells.values()
+    outer = cell.region
+    radii = np.linspace(0.2, 19.8, 99)
+    regions = [-openmc.Sphere(r=r) for r in radii]
+    cells = [openmc.Cell(fill=cell.fill, region=regions[0])]
+    for inner, out in zip(regions[:-1], regions[1:]):
+        cells.append(openmc.Cell(fill=cell.fill, region=~inner & out))
+    cells.append(openmc.Cell(fill=cell.fill, region=~regions[-1] & outer))
+    model.geometry = openmc.Geometry(cells)
+
+
+@pytest.mark.parametrize('estimator, event_based, split', [
+    ('tracklength', False, False), ('collision', False, False),
+    ('tracklength', True, False), ('tracklength', False, True),
+    ('tracklength', True, True)])
+def test_ndpp_scores(model, estimator, event_based, split):
     model.settings.event_based = event_based
+    if split:
+        _split_cells(model)
     sp_path = _run(model)
     with openmc.StatePoint(sp_path) as sp:
         def values(name, score, nuclide=None):

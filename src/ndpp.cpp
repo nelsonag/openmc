@@ -3,6 +3,7 @@
 #include <algorithm> // for max, min
 #include <atomic>
 #include <cmath> // for abs
+#include <mutex>
 
 #include <fmt/core.h>
 #ifdef _OPENMP
@@ -629,6 +630,12 @@ struct DeferredSink {
     double f;
     if (weight == 0.0 || !locate_cached(matrix, E, threshold, hint, i, f))
       return;
+    add(matrix, i, f, weight);
+  }
+
+  //! Add a weight at a located grid position of a matrix
+  void add(const NdppMatrix& matrix, std::size_t i, double f, double weight)
+  {
     const auto& lay = d.layouts[matrix.id_];
     int64_t idx = lay.offset[ebin] + (static_cast<int64_t>(i) - lay.i_lo[ebin]);
     if (idx < lay.offset[ebin] || idx >= lay.offset[ebin + 1])
@@ -672,6 +679,120 @@ DeferredSink deferred_sink(Tally& tally, int score_index, int64_t filter_index)
   if (!d.dirty.load(std::memory_order_relaxed))
     d.dirty.store(true, std::memory_order_relaxed);
   return {d, (key * d.n_scores + score_index) * d.n_matrices, ebin};
+}
+
+//==============================================================================
+// Track-length buffering
+//
+// A particle's energy only changes at collisions, so between two collisions
+// everything an event adds to the deferred weights is fixed except a scalar:
+// the grid positions, cross sections and atom densities depend only on the
+// energy, the tally bin, the material and its temperature, while the flux
+// (track length times weight) varies. Each thread therefore keeps, for the
+// energy it is currently scoring, a short list of the distinct (tally, score,
+// filter bin, nuclide, material, temperature, density) combinations it has
+// seen. The first event of a combination does the work of finding what each
+// matrix gets per unit flux; later events only add their flux to it. The
+// list is flushed into the deferred weights when the energy changes and
+// before the weights are applied at the end of a batch.
+//==============================================================================
+
+//! What one matrix gets per unit flux for an entry of a flight buffer
+struct FlightTerm {
+  const NdppMatrix* matrix;
+  double factor; //!< Weight per unit flux
+  std::size_t i; //!< Grid interval
+  double f;      //!< Interpolation factor
+};
+
+//! One distinct combination of a flight buffer
+struct FlightEntry {
+  const Tally* tally;
+  int score_index;
+  int64_t filter_index;
+  int i_nuclide;
+  int material;
+  double sqrtkT;
+  double density_mult;
+  DeferredSink sink;
+  double flux;    //!< Sum of flux times filter weight over its events
+  int first_term; //!< Start of its terms in FlightBuffer::terms
+  int n_terms;    //!< Number of terms
+  int first_temp; //!< Start of its nuclides' temperatures in temps, if kept
+};
+
+struct FlightBuffer;
+
+//! Every thread's flight buffer, so that all can be flushed at batch end
+vector<FlightBuffer*> flight_buffers;
+std::mutex flight_buffers_mutex;
+
+//! The events a thread scored at one energy, not yet added to the deferred
+//! weights
+struct FlightBuffer {
+  double E {-1.0};
+  int generation {-1};
+  vector<FlightEntry> entries;
+  vector<FlightTerm> terms;
+  //! Temperature index of each nuclide of each entry when temperatures are
+  //! sampled by interpolation (the cross sections of a nuclide are then
+  //! evaluated at either temperature, so entries must match on them too)
+  vector<int> temps;
+
+  FlightBuffer()
+  {
+    std::lock_guard<std::mutex> lock(flight_buffers_mutex);
+    flight_buffers.push_back(this);
+  }
+
+  ~FlightBuffer()
+  {
+    std::lock_guard<std::mutex> lock(flight_buffers_mutex);
+    flight_buffers.erase(
+      std::find(flight_buffers.begin(), flight_buffers.end(), this));
+  }
+
+  //! Add the buffered events to the deferred weights and empty the buffer
+  void flush()
+  {
+    if (generation == library_generation) {
+      for (auto& e : entries) {
+        if (e.flux == 0.0)
+          continue;
+        for (int k = e.first_term; k < e.first_term + e.n_terms; ++k) {
+          const auto& t = terms[k];
+          e.sink.add(*t.matrix, t.i, t.f, t.factor * e.flux);
+        }
+      }
+    }
+    entries.clear();
+    terms.clear();
+    temps.clear();
+  }
+};
+
+thread_local FlightBuffer flight_buffer;
+
+//! Records what each matrix gets per unit flux, in place of adding it
+struct RecordingSink {
+  vector<FlightTerm>& terms;
+
+  void operator()(const NdppMatrix& matrix, double E, double weight,
+    bool threshold, GridHint hint)
+  {
+    std::size_t i;
+    double f;
+    if (weight == 0.0 || !locate_cached(matrix, E, threshold, hint, i, f))
+      return;
+    terms.push_back({&matrix, weight, i, f});
+  }
+};
+
+//! Temperature index of a nuclide's cross sections at the particle's last
+//! evaluation
+int nuclide_temp(Particle& p, int i_nuclide)
+{
+  return p.neutron_xs(i_nuclide).index_temp;
 }
 
 //! Add a row of a matrix, times a weight, to every outgoing group and angular
@@ -1015,7 +1136,9 @@ void initialize_ndpp()
     read_ndpp_data(n_keep);
   }
 
-  // Check every tally that uses the library and set up its deferred weights
+  // Check every tally that uses the library and set up its deferred weights.
+  // Anything buffered or cached for an earlier setup is discarded.
+  ++library_generation;
   deferred.clear();
   for (auto& t : model::tallies) {
     if (t->ndpp_) {
@@ -1036,32 +1159,71 @@ void score_ndpp_nonanalog(Particle& p, Tally& tally, int score_bin,
   bool chi = is_ndpp_chi_score(score_bin);
   if (chi && p.macro_xs().fission == 0.0)
     return;
+  int material = p.material();
+  if (i_nuclide < 0 && material == MATERIAL_VOID)
+    return;
 
-  bool nu = score_bin == SCORE_NDPP_NU_SCATTER;
-  DeferredSink sink = deferred_sink(tally, score_index, filter_index);
-
-  if (i_nuclide >= 0) {
-    double weight = atom_density * flux * filter_weight;
-    if (chi) {
-      add_nuclide_chi(p, i_nuclide, weight, score_bin, sink);
-    } else {
-      add_nuclide_scatter(p, i_nuclide, weight, nu, sink);
-    }
-  } else {
-    if (p.material() == MATERIAL_VOID)
-      return;
-    const Material& material {*model::materials[p.material()]};
-    for (int i = 0; i < material.nuclide_.size(); ++i) {
-      int j_nuclide = material.nuclide_[i];
-      double weight =
-        material.atom_density(i, p.density_mult()) * flux * filter_weight;
-      if (chi) {
-        add_nuclide_chi(p, j_nuclide, weight, score_bin, sink);
-      } else {
-        add_nuclide_scatter(p, j_nuclide, weight, nu, sink);
-      }
-    }
+  // A new energy: add what was buffered at the last one
+  auto& buf = flight_buffer;
+  double E = p.E_last();
+  if (E != buf.E || buf.generation != library_generation) {
+    buf.flush();
+    buf.E = E;
+    buf.generation = library_generation;
   }
+
+  // The nuclides whose data the event uses
+  const Material* mat =
+    material != MATERIAL_VOID ? model::materials[material].get() : nullptr;
+  bool keep_temps =
+    settings::temperature_method == TemperatureMethod::INTERPOLATION;
+  auto nuclide = [&](int k) {
+    return i_nuclide >= 0 ? i_nuclide : mat->nuclide_[k];
+  };
+  int n_nuclides = i_nuclide >= 0 ? 1 : mat->nuclide_.size();
+
+  // Look for an entry the event can join, most recent first
+  double sqrtkT = p.sqrtkT();
+  double density_mult = p.density_mult();
+  for (int n = buf.entries.size() - 1; n >= 0; --n) {
+    auto& e = buf.entries[n];
+    if (e.tally != &tally || e.score_index != score_index ||
+        e.filter_index != filter_index || e.i_nuclide != i_nuclide ||
+        e.material != material || e.sqrtkT != sqrtkT ||
+        e.density_mult != density_mult)
+      continue;
+    if (keep_temps) {
+      bool same = true;
+      for (int k = 0; k < n_nuclides && same; ++k)
+        same = buf.temps[e.first_temp + k] == nuclide_temp(p, nuclide(k));
+      if (!same)
+        continue;
+    }
+    e.flux += flux * filter_weight;
+    return;
+  }
+
+  // A new entry: record what each matrix gets per unit flux
+  FlightEntry e {&tally, score_index, filter_index, i_nuclide, material, sqrtkT,
+    density_mult, deferred_sink(tally, score_index, filter_index),
+    flux * filter_weight, static_cast<int>(buf.terms.size()), 0,
+    static_cast<int>(buf.temps.size())};
+  bool nu = score_bin == SCORE_NDPP_NU_SCATTER;
+  RecordingSink sink {buf.terms};
+  for (int k = 0; k < n_nuclides; ++k) {
+    int j_nuclide = nuclide(k);
+    double density =
+      i_nuclide >= 0 ? atom_density : mat->atom_density(k, density_mult);
+    if (chi) {
+      add_nuclide_chi(p, j_nuclide, density, score_bin, sink);
+    } else {
+      add_nuclide_scatter(p, j_nuclide, density, nu, sink);
+    }
+    if (keep_temps)
+      buf.temps.push_back(nuclide_temp(p, j_nuclide));
+  }
+  e.n_terms = buf.terms.size() - e.first_term;
+  buf.entries.push_back(e);
 }
 
 void score_ndpp_analog(Particle& p, Tally& tally, int score_bin,
@@ -1086,6 +1248,10 @@ void score_ndpp_analog(Particle& p, Tally& tally, int score_bin,
 
 void apply_ndpp_deferred()
 {
+  // Add every thread's buffered events (the threads are idle here)
+  for (auto* buf : flight_buffers)
+    buf->flush();
+
   for (auto& t : model::tallies) {
     if (!t->ndpp_ || t->ndpp_deferred_ == C_NONE)
       continue;
