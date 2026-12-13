@@ -36,6 +36,7 @@ namespace data {
 vector<double> ndpp_group_edges;
 NdppScatterFormat ndpp_scatter_format {NdppScatterFormat::LEGENDRE};
 int ndpp_order {0};
+int ndpp_n_angle {0};
 vector<unique_ptr<NdppTable>> ndpp_nuclides;
 vector<unique_ptr<NdppTable>> ndpp_thermal;
 } // namespace data
@@ -45,8 +46,8 @@ vector<unique_ptr<NdppTable>> ndpp_thermal;
 //==============================================================================
 
 NdppMatrix::NdppMatrix(hid_t group, const std::string& energy_name,
-  const std::string& name, int n_angle)
-  : n_angle_ {n_angle}
+  const std::string& name, int n_angle, int n_keep)
+  : n_angle_ {n_keep > 0 ? std::min(n_keep, n_angle) : n_angle}
 {
   read_dataset(group, energy_name.c_str(), energy_);
   read_dataset(group, (name + "_g_min").c_str(), g_min_);
@@ -76,10 +77,22 @@ NdppMatrix::NdppMatrix(hid_t group, const std::string& energy_name,
       offset += static_cast<int64_t>(g_max_[i] - g_min_[i] + 1) * n_angle_;
     }
   }
-  if (offset != static_cast<int64_t>(data_.size())) {
+  if (offset * n_angle != static_cast<int64_t>(data_.size()) * n_angle_) {
     fatal_error(fmt::format("NDPP dataset '{}' has {} values, but its bounds "
                             "describe {} values.",
-      name, data_.size(), offset));
+      name, data_.size(), offset / n_angle_ * n_angle));
+  }
+
+  // Keep only the first n_angle_ values of each group (the Legendre orders
+  // that tallies use), packing them in place
+  if (n_angle_ < n_angle) {
+    int64_t n_values = offset / n_angle_;
+    for (int64_t k = 0; k < n_values; ++k) {
+      for (int a = 0; a < n_angle_; ++a)
+        data_[k * n_angle_ + a] = data_[k * n_angle + a];
+    }
+    data_.resize(offset);
+    data_.shrink_to_fit();
   }
 }
 
@@ -138,7 +151,8 @@ void NdppMatrix::accumulate(double E, double weight, bool threshold, int n_out,
 // NdppTable implementation
 //==============================================================================
 
-NdppTable::NdppTable(hid_t group, const vector<double>& kTs, int n_angle)
+NdppTable::NdppTable(
+  hid_t group, const vector<double>& kTs, int n_angle, int n_keep)
 {
   name_ = object_name(group).substr(1);
 
@@ -183,7 +197,8 @@ NdppTable::NdppTable(hid_t group, const vector<double>& kTs, int n_angle)
   for (int i : loaded) {
     kTs_.push_back(available[i]);
     hid_t T_group = open_group(group, names[i]);
-    elastic_.emplace_back(T_group, "elastic_energy", "elastic", n_angle);
+    elastic_.emplace_back(
+      T_group, "elastic_energy", "elastic", n_angle, n_keep);
     if (object_exists(T_group, "chi_energy")) {
       total_chi_.emplace_back(T_group, "chi_energy", "total_chi", 1);
       prompt_chi_.emplace_back(T_group, "chi_energy", "prompt_chi", 1);
@@ -193,9 +208,10 @@ NdppTable::NdppTable(hid_t group, const vector<double>& kTs, int n_angle)
 
   // Read the temperature-independent inelastic data, if present
   if (object_exists(group, "inelastic_energy")) {
-    inelastic_ = NdppMatrix(group, "inelastic_energy", "inelastic", n_angle);
+    inelastic_ =
+      NdppMatrix(group, "inelastic_energy", "inelastic", n_angle, n_keep);
     nu_inelastic_ =
-      NdppMatrix(group, "inelastic_energy", "nu_inelastic", n_angle);
+      NdppMatrix(group, "inelastic_energy", "nu_inelastic", n_angle, n_keep);
   }
 }
 
@@ -409,23 +425,20 @@ void add_nuclide_chi(Particle& p, int i_nuclide, double weight, int score_bin,
   }
 }
 
-//! Move the buffer's contents into the tally results and clear the buffer
 //! Scratch space for one NDPP score: one value per outgoing group and angular
 //! bin, kept zeroed between scores. Each thread has its own, allocated on its
 //! first NDPP score, so scoring itself never allocates.
 double* scratch_buffer()
 {
   thread_local vector<double> buffer;
-  int n_angle = data::ndpp_scatter_format == NdppScatterFormat::LEGENDRE
-                  ? data::ndpp_order + 1
-                  : data::ndpp_order;
-  auto size =
-    static_cast<std::size_t>(data::ndpp_group_edges.size() - 1) * n_angle;
+  auto size = static_cast<std::size_t>(data::ndpp_group_edges.size() - 1) *
+              std::max(data::ndpp_n_angle, 1);
   if (buffer.size() < size)
     buffer.resize(size, 0.0);
   return buffer.data();
 }
 
+//! Move the buffer's contents into the tally results and clear the buffer
 void flush_buffer(Tally& tally, int score_index, int64_t filter_index,
   int n_out, double* buffer, int g_lo, int g_hi)
 {
@@ -444,6 +457,105 @@ void flush_buffer(Tally& tally, int score_index, int64_t filter_index,
       value = 0.0;
     }
   }
+}
+
+//! Read the format, order and group structure of the NDPP library
+void read_ndpp_header()
+{
+  hid_t file_id = file_open(settings::path_ndpp_library, 'r');
+
+  // Check the file type and version
+  std::string filetype;
+  read_attribute(file_id, "filetype", filetype);
+  if (filetype.find("ndpp") != 0) {
+    fatal_error(
+      fmt::format("{} is not an NDPP library.", settings::path_ndpp_library));
+  }
+  array<int, 2> version;
+  read_attribute(file_id, "version", version);
+  if (version[0] != NDPP_VERSION_MAJOR) {
+    fatal_error(fmt::format("NDPP library {} has format version {}.{}, but "
+                            "OpenMC reads version {}.x.",
+      settings::path_ndpp_library, version[0], version[1], NDPP_VERSION_MAJOR));
+  }
+
+  // Read the angular representation and group structure
+  std::string format;
+  read_attribute(file_id, "scatter_format", format);
+  read_attribute(file_id, "order", data::ndpp_order);
+  if (format.find("legendre") == 0) {
+    data::ndpp_scatter_format = NdppScatterFormat::LEGENDRE;
+  } else if (format.find("histogram") == 0) {
+    data::ndpp_scatter_format = NdppScatterFormat::HISTOGRAM;
+  } else {
+    fatal_error(fmt::format("Unknown NDPP scatter format '{}' in {}.", format,
+      settings::path_ndpp_library));
+  }
+  read_dataset(file_id, "group structure", data::ndpp_group_edges);
+  file_close(file_id);
+}
+
+//! Number of angular values per outgoing group that the tallies need: every
+//! histogram bin, or the Legendre moments up to the highest order of any
+//! tally's Legendre filter (P0 alone if no tally has one)
+int needed_angles()
+{
+  int n_library = data::ndpp_scatter_format == NdppScatterFormat::LEGENDRE
+                    ? data::ndpp_order + 1
+                    : data::ndpp_order;
+  if (data::ndpp_scatter_format == NdppScatterFormat::HISTOGRAM)
+    return n_library;
+
+  int n = 1;
+  for (const auto& t : model::tallies) {
+    if (!t->ndpp_)
+      continue;
+    for (auto i_filt : t->filters()) {
+      const auto* leg =
+        dynamic_cast<const LegendreFilter*>(model::tally_filters[i_filt].get());
+      if (leg)
+        n = std::max(n, leg->order() + 1);
+    }
+  }
+  // A higher order than the library's is an error reported by
+  // check_ndpp_tally
+  return std::min(n, n_library);
+}
+
+//! Read the data of every nuclide and thermal scattering table in use,
+//! keeping n_keep angular values per outgoing group
+void read_ndpp_data(int n_keep)
+{
+  int n_angle = data::ndpp_scatter_format == NdppScatterFormat::LEGENDRE
+                  ? data::ndpp_order + 1
+                  : data::ndpp_order;
+  data::ndpp_nuclides.clear();
+  data::ndpp_thermal.clear();
+
+  hid_t file_id = file_open(settings::path_ndpp_library, 'r');
+  for (const auto& nuc : data::nuclides) {
+    if (!object_exists(file_id, nuc->name_.c_str())) {
+      fatal_error(fmt::format("Nuclide {} is not in the NDPP library {}.",
+        nuc->name_, settings::path_ndpp_library));
+    }
+    hid_t group = open_group(file_id, nuc->name_.c_str());
+    data::ndpp_nuclides.push_back(
+      make_unique<NdppTable>(group, nuc->kTs_, n_angle, n_keep));
+    close_group(group);
+  }
+  for (const auto& sab : data::thermal_scatt) {
+    if (!object_exists(file_id, sab->name_.c_str())) {
+      fatal_error(fmt::format("Thermal scattering table {} is not in the "
+                              "NDPP library {}.",
+        sab->name_, settings::path_ndpp_library));
+    }
+    hid_t group = open_group(file_id, sab->name_.c_str());
+    data::ndpp_thermal.push_back(
+      make_unique<NdppTable>(group, sab->kTs_, n_angle, n_keep));
+    close_group(group);
+  }
+  file_close(file_id);
+  data::ndpp_n_angle = n_keep;
 }
 
 } // namespace
@@ -484,70 +596,18 @@ void initialize_ndpp()
                 "(the <ndpp_library> element of tallies.xml).");
   }
 
-  // Read the library unless it was already read for an earlier simulation
-  if (data::ndpp_group_edges.empty()) {
+  // Read the library's header unless it was already read for an earlier
+  // simulation
+  if (data::ndpp_group_edges.empty())
+    read_ndpp_header();
+
+  // Read the data, keeping only the Legendre orders that the tallies use,
+  // unless an earlier simulation already read at least those
+  int n_keep = needed_angles();
+  if (data::ndpp_n_angle < n_keep) {
     write_message(
       5, "Reading NDPP library from {}", settings::path_ndpp_library);
-
-    hid_t file_id = file_open(settings::path_ndpp_library, 'r');
-
-    // Check the file type and version
-    std::string filetype;
-    read_attribute(file_id, "filetype", filetype);
-    if (filetype.find("ndpp") != 0) {
-      fatal_error(
-        fmt::format("{} is not an NDPP library.", settings::path_ndpp_library));
-    }
-    array<int, 2> version;
-    read_attribute(file_id, "version", version);
-    if (version[0] != NDPP_VERSION_MAJOR) {
-      fatal_error(fmt::format("NDPP library {} has format version {}.{}, but "
-                              "OpenMC reads version {}.x.",
-        settings::path_ndpp_library, version[0], version[1],
-        NDPP_VERSION_MAJOR));
-    }
-
-    // Read the angular representation and group structure
-    std::string format;
-    read_attribute(file_id, "scatter_format", format);
-    read_attribute(file_id, "order", data::ndpp_order);
-    if (format.find("legendre") == 0) {
-      data::ndpp_scatter_format = NdppScatterFormat::LEGENDRE;
-    } else if (format.find("histogram") == 0) {
-      data::ndpp_scatter_format = NdppScatterFormat::HISTOGRAM;
-    } else {
-      fatal_error(fmt::format("Unknown NDPP scatter format '{}' in {}.", format,
-        settings::path_ndpp_library));
-    }
-    int n_angle = data::ndpp_scatter_format == NdppScatterFormat::LEGENDRE
-                    ? data::ndpp_order + 1
-                    : data::ndpp_order;
-    read_dataset(file_id, "group structure", data::ndpp_group_edges);
-
-    // Read the data of every nuclide and thermal scattering table in use
-    for (const auto& nuc : data::nuclides) {
-      if (!object_exists(file_id, nuc->name_.c_str())) {
-        fatal_error(fmt::format("Nuclide {} is not in the NDPP library {}.",
-          nuc->name_, settings::path_ndpp_library));
-      }
-      hid_t group = open_group(file_id, nuc->name_.c_str());
-      data::ndpp_nuclides.push_back(
-        make_unique<NdppTable>(group, nuc->kTs_, n_angle));
-      close_group(group);
-    }
-    for (const auto& sab : data::thermal_scatt) {
-      if (!object_exists(file_id, sab->name_.c_str())) {
-        fatal_error(fmt::format("Thermal scattering table {} is not in the "
-                                "NDPP library {}.",
-          sab->name_, settings::path_ndpp_library));
-      }
-      hid_t group = open_group(file_id, sab->name_.c_str());
-      data::ndpp_thermal.push_back(
-        make_unique<NdppTable>(group, sab->kTs_, n_angle));
-      close_group(group);
-    }
-
-    file_close(file_id);
+    read_ndpp_data(n_keep);
   }
 
   // Check every tally that uses the library
@@ -634,6 +694,7 @@ void free_memory_ndpp()
   data::ndpp_group_edges.clear();
   data::ndpp_nuclides.clear();
   data::ndpp_thermal.clear();
+  data::ndpp_n_angle = 0;
 }
 
 } // namespace openmc

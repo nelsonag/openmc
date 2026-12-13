@@ -267,6 +267,31 @@ def test_ndpp_analog(model):
         assert np.all((v > 0) == (s > 0))
 
 
+def test_ndpp_lower_order(model):
+    """Tallies of lower Legendre order than the library get the same moments
+    as a full-order tally; only the orders tallies use are kept in memory"""
+    sp_path = _run(model)
+    with openmc.StatePoint(sp_path) as sp:
+        full = {t.name: t.mean.copy() for t in sp.tallies.values()
+                if t.name.startswith('ndpp')}
+
+    order = 1
+    for t in model.tallies:
+        t.filters = [openmc.LegendreFilter(order)
+                     if isinstance(f, openmc.LegendreFilter) else f
+                     for f in t.filters]
+    sp_path = _run(model)
+    with openmc.StatePoint(sp_path) as sp:
+        for t in sp.tallies.values():
+            if t.name not in full:
+                continue
+            ref = full[t.name]
+            if any(isinstance(f, openmc.LegendreFilter) for f in t.filters):
+                ref = ref.reshape(-1, A, *ref.shape[1:])[:, :order + 1]
+            assert np.allclose(t.mean.reshape(ref.shape), ref,
+                               rtol=1e-14, atol=0.)
+
+
 def test_ndpp_tallies_xml(run_in_tmpdir):
     """The NDPP library path is written to and read from tallies.xml"""
     t = openmc.Tally()

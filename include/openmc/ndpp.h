@@ -62,9 +62,12 @@ public:
   //! \param[in] energy_name Name of the incoming energy dataset
   //! \param[in] name Name of the matrix; its bounds are read from the datasets
   //!   name + "_g_min" and name + "_g_max"
-  //! \param[in] n_angle Number of angular values per outgoing group
+  //! \param[in] n_angle Number of angular values per outgoing group in the
+  //!   library
+  //! \param[in] n_keep Number of angular values per outgoing group to keep
+  //!   (the lowest Legendre orders); all of them if not positive
   NdppMatrix(hid_t group, const std::string& energy_name,
-    const std::string& name, int n_angle);
+    const std::string& name, int n_angle, int n_keep = 0);
 
   //----------------------------------------------------------------------------
   // Methods
@@ -121,8 +124,11 @@ public:
   //! \param[in] kTs Temperatures in [eV] that OpenMC loaded for the nuclide
   //!   or thermal scattering table
   //! \param[in] n_angle Number of angular values per outgoing group in the
-  //!   scattering matrices
-  NdppTable(hid_t group, const vector<double>& kTs, int n_angle);
+  //!   library's scattering matrices
+  //! \param[in] n_keep Number of angular values per outgoing group to keep
+  //!   (the lowest Legendre orders); all of them if not positive
+  NdppTable(
+    hid_t group, const vector<double>& kTs, int n_angle, int n_keep = 0);
 
   //----------------------------------------------------------------------------
   // Methods
@@ -185,6 +191,11 @@ extern NdppScatterFormat ndpp_scatter_format;
 
 //! Legendre order, or number of cosine bins, of the NDPP scattering data
 extern int ndpp_order;
+
+//! Number of angular values per outgoing group kept in memory: every cosine
+//! bin, or the Legendre moments up to the highest order a tally uses; 0 if no
+//! data has been read
+extern int ndpp_n_angle;
 
 //! NDPP data for each nuclide, indexed like data::nuclides
 extern vector<unique_ptr<NdppTable>> ndpp_nuclides;
