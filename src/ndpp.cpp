@@ -581,6 +581,42 @@ unique_ptr<DeferredTally> make_deferred(const Tally& tally)
 }
 
 //! Adds an event's weights to a tally's deferred storage
+//! A matrix grid position found by NdppMatrix::locate
+struct CachedLocation {
+  double E {-1.0};     //!< Energy located, or negative if none
+  int generation {-1}; //!< Library load the entry belongs to
+  bool found {false};  //!< Whether the matrix has data at E
+  std::size_t i {0};   //!< Grid interval
+  double f {0.0};      //!< Interpolation factor
+};
+
+//! Number of times the NDPP library was loaded, so that cached locations from
+//! an earlier load are never used
+int library_generation {0};
+
+//! Last location found in each matrix, by matrix id, for each thread. A
+//! particle's energy only changes at collisions, so every track segment
+//! between two collisions, in every tally, locates the same energy.
+thread_local vector<CachedLocation> location_cache;
+
+//! Locate an energy in a matrix (see NdppMatrix::locate), reusing the last
+//! location found in that matrix by this thread if it was at the same energy
+bool locate_cached(const NdppMatrix& matrix, double E, bool threshold,
+  GridHint hint, std::size_t& i, double& f)
+{
+  if (location_cache.size() != data::ndpp_matrices.size())
+    location_cache.assign(data::ndpp_matrices.size(), CachedLocation {});
+  auto& c = location_cache[matrix.id_];
+  if (c.E != E || c.generation != library_generation) {
+    c.E = E;
+    c.generation = library_generation;
+    c.found = matrix.locate(E, threshold, c.i, c.f, hint.i_temp, hint.i_grid);
+  }
+  i = c.i;
+  f = c.f;
+  return c.found;
+}
+
 struct DeferredSink {
   DeferredTally& d;
   int64_t block_base; //!< Index of the (key, score) blocks
@@ -591,8 +627,7 @@ struct DeferredSink {
   {
     std::size_t i;
     double f;
-    if (weight == 0.0 ||
-        !matrix.locate(E, threshold, i, f, hint.i_temp, hint.i_grid))
+    if (weight == 0.0 || !locate_cached(matrix, E, threshold, hint, i, f))
       return;
     const auto& lay = d.layouts[matrix.id_];
     int64_t idx = lay.offset[ebin] + (static_cast<int64_t>(i) - lay.i_lo[ebin]);
@@ -905,7 +940,8 @@ void read_ndpp_data(int n_keep)
     }
   }
 
-  // Number every matrix, for the deferred weights
+  // Number every matrix, for the deferred weights and the location cache
+  ++library_generation;
   data::ndpp_matrices.clear();
   auto add = [](NdppMatrix& m) {
     if (m.empty())
