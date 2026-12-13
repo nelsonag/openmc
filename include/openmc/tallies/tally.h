@@ -192,6 +192,9 @@ public:
   //! outgoing group (histogram data tallied without a mu filter)
   bool ndpp_sum_angles_ {false};
 
+  //! Index of this tally's deferred NDPP weights (see ndpp.cpp), or C_NONE
+  int ndpp_deferred_ {C_NONE};
+
 private:
   //----------------------------------------------------------------------------
   // Private data.

@@ -1,7 +1,8 @@
 #include "openmc/ndpp.h"
 
 #include <algorithm> // for max, min
-#include <cmath>     // for abs
+#include <atomic>
+#include <cmath> // for abs
 
 #include <fmt/core.h>
 
@@ -39,6 +40,7 @@ int ndpp_order {0};
 int ndpp_n_angle {0};
 vector<unique_ptr<NdppTable>> ndpp_nuclides;
 vector<unique_ptr<NdppTable>> ndpp_thermal;
+vector<NdppMatrix*> ndpp_matrices;
 } // namespace data
 
 //==============================================================================
@@ -96,21 +98,17 @@ NdppMatrix::NdppMatrix(hid_t group, const std::string& energy_name,
   }
 }
 
-void NdppMatrix::accumulate(double E, double weight, bool threshold, int n_out,
-  bool sum_angles, double* buffer, int& g_lo, int& g_hi) const
+bool NdppMatrix::locate(
+  double E, bool threshold, std::size_t& i, double& f) const
 {
   auto n = energy_.size();
   if (n == 0)
-    return;
-
-  // Find the grid interval bracketing E and the interpolation factor
-  std::size_t i;
-  double f;
+    return false;
   if (E <= energy_.front()) {
     // Below a threshold, the reaction does not occur (its data at the first
     // grid point is zero by construction anyway)
     if (threshold)
-      return;
+      return false;
     i = 0;
     f = 0.0;
   } else if (E >= energy_.back()) {
@@ -120,31 +118,7 @@ void NdppMatrix::accumulate(double E, double weight, bool threshold, int n_out,
     i = lower_bound_index(energy_.begin(), energy_.end(), E);
     f = (E - energy_[i]) / (energy_[i + 1] - energy_[i]);
   }
-
-  // Add the two bracketing rows with their interpolation weights
-  for (int k = 0; k < 2; ++k) {
-    std::size_t j = i + k;
-    double w = (k == 0) ? weight * (1.0 - f) : weight * f;
-    if (w == 0.0 || j >= n || g_max_[j] < g_min_[j])
-      continue;
-
-    const double* row = data_.data() + offset_[j];
-    for (int g = g_min_[j]; g <= g_max_[j]; ++g) {
-      const double* values = row + (g - g_min_[j]) * n_angle_;
-      if (sum_angles) {
-        double sum = 0.0;
-        for (int a = 0; a < n_angle_; ++a)
-          sum += values[a];
-        buffer[g] += w * sum;
-      } else {
-        double* out = buffer + static_cast<int64_t>(g) * n_out;
-        for (int a = 0; a < n_out; ++a)
-          out[a] += w * values[a];
-      }
-    }
-    g_lo = std::min(g_lo, g_min_[j]);
-    g_hi = std::max(g_hi, g_max_[j]);
-  }
+  return true;
 }
 
 //==============================================================================
@@ -368,9 +342,11 @@ void check_ndpp_tally(Tally& tally)
 }
 
 //! Add the scattering data of one nuclide at the particle's pre-collision
-//! energy into the buffer
-void add_nuclide_scatter(Particle& p, int i_nuclide, double weight, bool nu,
-  int n_out, bool sum_angles, double* buffer, int& g_lo, int& g_hi)
+//! energy to a sink, called as sink(matrix, E, weight, threshold) for each
+//! matrix that contributes
+template<typename Sink>
+void add_nuclide_scatter(
+  Particle& p, int i_nuclide, double weight, bool nu, Sink& sink)
 {
   double E = p.E_last();
   double kT = p.sqrtkT() * p.sqrtkT();
@@ -386,26 +362,27 @@ void add_nuclide_scatter(Particle& p, int i_nuclide, double weight, bool nu,
   if (micro.index_sab != C_NONE && micro.thermal > 0.0) {
     const auto& sab = *data::ndpp_thermal[micro.index_sab];
     int t = sab.temperature_index(micro.index_temp_sab, kT);
-    sab.elastic_[t].accumulate(
-      E, weight * micro.thermal, false, n_out, sum_angles, buffer, g_lo, g_hi);
+    sink(sab.elastic_[t], E, weight * micro.thermal, false);
     free_elastic -= micro.thermal;
   }
 
   if (free_elastic > 0.0) {
     int t = table.temperature_index(micro.index_temp, kT);
-    table.elastic_[t].accumulate(
-      E, weight * free_elastic, false, n_out, sum_angles, buffer, g_lo, g_hi);
+    sink(table.elastic_[t], E, weight * free_elastic, false);
   }
 
   // The inelastic data already includes the cross sections
   const auto& inelastic = nu ? table.nu_inelastic_ : table.inelastic_;
-  inelastic.accumulate(E, weight, true, n_out, sum_angles, buffer, g_lo, g_hi);
+  if (!inelastic.empty())
+    sink(inelastic, E, weight, true);
 }
 
 //! Add the fission neutron production of one nuclide, distributed over the
-//! outgoing groups by its fission spectrum, into the buffer
-void add_nuclide_chi(Particle& p, int i_nuclide, double weight, int score_bin,
-  double* buffer, int& g_lo, int& g_hi)
+//! outgoing groups by its fission spectrum, to a sink (see
+//! add_nuclide_scatter)
+template<typename Sink>
+void add_nuclide_chi(
+  Particle& p, int i_nuclide, double weight, int score_bin, Sink& sink)
 {
   const auto& nuc = *data::nuclides[i_nuclide];
   const auto& table = *data::ndpp_nuclides[i_nuclide];
@@ -416,45 +393,274 @@ void add_nuclide_chi(Particle& p, int i_nuclide, double weight, int score_bin,
   const auto& micro = p.neutron_xs(i_nuclide);
   int t = table.temperature_index(micro.index_temp, p.sqrtkT() * p.sqrtkT());
   if (score_bin == SCORE_NDPP_NU_FISSION) {
-    table.total_chi_[t].accumulate(
-      E, weight * micro.nu_fission, false, 1, false, buffer, g_lo, g_hi);
+    sink(table.total_chi_[t], E, weight * micro.nu_fission, false);
   } else {
     double nu_prompt = nuc.nu(E, ReactionProduct::EmissionMode::prompt);
-    table.prompt_chi_[t].accumulate(E, weight * micro.fission * nu_prompt,
-      false, 1, false, buffer, g_lo, g_hi);
+    sink(table.prompt_chi_[t], E, weight * micro.fission * nu_prompt, false);
   }
 }
 
-//! Scratch space for one NDPP score: one value per outgoing group and angular
-//! bin, kept zeroed between scores. Each thread has its own, allocated on its
-//! first NDPP score, so scoring itself never allocates.
-double* scratch_buffer()
+//==============================================================================
+// Deferred scoring
+//
+// Scoring an NDPP matrix at every event means adding a whole row (every
+// outgoing group and angular bin) to the tally. Instead, each event adds only
+// its weight to the two incoming energy grid points of each matrix that
+// bracket its energy, the same linear interpolation weights the row would
+// have been built with. At the end of each batch, the rows are added to the
+// tally once per grid point, weighted by these sums. The result is the same
+// sum of rows in a different order, and since it is added to the tally once
+// per batch, the batch statistics are unchanged.
+//
+// The weights are kept per tally, per combination of the bins of its filters
+// other than the outgoing energy, angular and incoming energy filters (the
+// "key"), per score bin and per matrix. An incoming energy filter is handled
+// apart: each of its bins only reaches the grid intervals that overlap it,
+// so a matrix stores weights for each energy bin over those intervals only.
+// The storage for a (key, score, matrix) is allocated when it is first
+// scored, so it grows with what the simulation actually scores.
+//==============================================================================
+
+//! Where the weights of each incoming energy bin start in a matrix's storage
+struct DeferredLayout {
+  vector<int> i_lo;       //!< First grid interval each energy bin reaches
+  vector<int64_t> offset; //!< Start of each energy bin's intervals; the last
+                          //!< entry is the number of intervals stored
+};
+
+//! Deferred weights of one tally
+struct DeferredTally {
+  int energy_filter {C_NONE}; //!< Position of the incoming energy filter
+  int n_ebins {1};            //!< Number of incoming energy bins (1 if none)
+  vector<int> key_filters;    //!< Positions of the filters forming the key
+  vector<int> key_n_bins;     //!< Number of bins of each key filter
+  int64_t n_keys {1};         //!< Number of key combinations
+  int n_scores {0};           //!< Number of score bins (scores x nuclides)
+  int n_matrices {0};         //!< Number of matrices in the library
+  vector<DeferredLayout> layouts; //!< Layout of each matrix's weights
+
+  //! Storage of each (key, score, matrix), null until first scored: two
+  //! weights (lower and upper grid point) per stored interval
+  unique_ptr<std::atomic<double*>[]> blocks;
+  int64_t n_blocks {0};
+
+  //! Whether anything was scored since the weights were last applied
+  std::atomic<bool> dirty {false};
+
+  ~DeferredTally()
+  {
+    for (int64_t k = 0; k < n_blocks; ++k)
+      delete[] blocks[k].load();
+  }
+};
+
+//! Deferred weights of each tally with NDPP scores, indexed by
+//! Tally::ndpp_deferred_
+vector<unique_ptr<DeferredTally>> deferred;
+
+//! Grid interval in which an energy falls (the index locate gives), for any
+//! energy
+int interval_index(const NdppMatrix& m, double E)
 {
-  thread_local vector<double> buffer;
-  auto size = static_cast<std::size_t>(data::ndpp_group_edges.size() - 1) *
-              std::max(data::ndpp_n_angle, 1);
-  if (buffer.size() < size)
-    buffer.resize(size, 0.0);
-  return buffer.data();
+  std::size_t i;
+  double f;
+  if (!m.locate(E, false, i, f))
+    return 0;
+  return static_cast<int>(i);
 }
 
-//! Move the buffer's contents into the tally results and clear the buffer
-void flush_buffer(Tally& tally, int score_index, int64_t filter_index,
-  int n_out, double* buffer, int g_lo, int g_hi)
+//! Set up the deferred weights of a tally
+unique_ptr<DeferredTally> make_deferred(const Tally& tally)
 {
+  auto d = make_unique<DeferredTally>();
+
+  // Incoming energy filter, if any (an outgoing energy filter is a subclass
+  // of EnergyFilter, so check the type)
+  const EnergyFilter* efilt = nullptr;
+  for (int i = 0; i < tally.filters().size(); ++i) {
+    if (i == tally.energyout_filter_ || i == tally.ndpp_angle_filter_)
+      continue;
+    const auto& filt = *model::tally_filters[tally.filters(i)];
+    if (filt.type() == FilterType::ENERGY && !efilt) {
+      efilt = dynamic_cast<const EnergyFilter*>(&filt);
+      d->energy_filter = i;
+      d->n_ebins = filt.n_bins();
+    } else {
+      d->key_filters.push_back(i);
+      d->key_n_bins.push_back(filt.n_bins());
+      d->n_keys *= filt.n_bins();
+    }
+  }
+  d->n_scores = tally.scores_.size() * tally.nuclides_.size();
+
+  // Layout of each matrix: the grid intervals each energy bin reaches
+  d->n_matrices = data::ndpp_matrices.size();
+  d->layouts.resize(d->n_matrices);
+  for (int m = 0; m < d->n_matrices; ++m) {
+    const auto& matrix = *data::ndpp_matrices[m];
+    auto& lay = d->layouts[m];
+    lay.offset.push_back(0);
+    for (int b = 0; b < d->n_ebins; ++b) {
+      int lo = 0;
+      int hi = static_cast<int>(matrix.energy_.size()) - 1;
+      if (efilt) {
+        lo = interval_index(matrix, efilt->bins()[b]);
+        hi = interval_index(matrix, efilt->bins()[b + 1]);
+      }
+      lay.i_lo.push_back(lo);
+      lay.offset.push_back(lay.offset.back() + std::max(hi - lo + 1, 0));
+    }
+  }
+
+  d->n_blocks = d->n_keys * d->n_scores * d->n_matrices;
+  d->blocks = make_unique<std::atomic<double*>[]>(d->n_blocks);
+  for (int64_t k = 0; k < d->n_blocks; ++k)
+    d->blocks[k].store(nullptr);
+  return d;
+}
+
+//! Adds an event's weights to a tally's deferred storage
+struct DeferredSink {
+  DeferredTally& d;
+  int64_t block_base; //!< Index of the (key, score) blocks
+  int ebin;           //!< Incoming energy bin of the event
+
+  void operator()(
+    const NdppMatrix& matrix, double E, double weight, bool threshold)
+  {
+    std::size_t i;
+    double f;
+    if (weight == 0.0 || !matrix.locate(E, threshold, i, f))
+      return;
+    const auto& lay = d.layouts[matrix.id_];
+    int64_t idx = lay.offset[ebin] + (static_cast<int64_t>(i) - lay.i_lo[ebin]);
+    if (idx < lay.offset[ebin] || idx >= lay.offset[ebin + 1])
+      return; // cannot happen: the bin's intervals were found from its edges
+
+    // Storage for this (key, score, matrix), allocated on first use
+    auto& slot = d.blocks[block_base + matrix.id_];
+    double* block = slot.load(std::memory_order_acquire);
+    if (!block) {
+      double* fresh = new double[2 * lay.offset.back()]();
+      if (slot.compare_exchange_strong(block, fresh)) {
+        block = fresh;
+      } else {
+        delete[] fresh;
+      }
+    }
+
+#pragma omp atomic
+    block[2 * idx] += weight * (1.0 - f);
+    if (f > 0.0) {
+#pragma omp atomic
+      block[2 * idx + 1] += weight * f;
+    }
+  }
+};
+
+//! Make the sink for an event of a tally
+DeferredSink deferred_sink(Tally& tally, int score_index, int64_t filter_index)
+{
+  auto& d = *deferred[tally.ndpp_deferred_];
+  int64_t key = 0;
+  for (int k = 0; k < d.key_filters.size(); ++k) {
+    int64_t bin =
+      (filter_index / tally.strides(d.key_filters[k])) % d.key_n_bins[k];
+    key = key * d.key_n_bins[k] + bin;
+  }
+  int ebin = 0;
+  if (d.energy_filter != C_NONE) {
+    ebin = (filter_index / tally.strides(d.energy_filter)) % d.n_ebins;
+  }
+  if (!d.dirty.load(std::memory_order_relaxed))
+    d.dirty.store(true, std::memory_order_relaxed);
+  return {d, (key * d.n_scores + score_index) * d.n_matrices, ebin};
+}
+
+//! Add a row of a matrix, times a weight, to every outgoing group and angular
+//! bin of a tally's results
+void add_row(const NdppMatrix& matrix, std::size_t j, double weight, int n_out,
+  bool sum_angles, Tally& tally, int64_t filter_index, int score_index)
+{
+  if (matrix.g_max_[j] < matrix.g_min_[j])
+    return;
   int64_t stride_g = tally.strides(tally.energyout_filter_);
   int64_t stride_a = (tally.ndpp_angle_filter_ != C_NONE)
                        ? tally.strides(tally.ndpp_angle_filter_)
                        : 0;
-  for (int g = g_lo; g <= g_hi; ++g) {
-    for (int a = 0; a < n_out; ++a) {
-      double& value = buffer[static_cast<int64_t>(g) * n_out + a];
-      if (value == 0.0)
+  const double* row = matrix.data_.data() + matrix.offset_[j];
+  int n_angle = matrix.n_angle_;
+  for (int g = matrix.g_min_[j]; g <= matrix.g_max_[j]; ++g) {
+    const double* values = row + (g - matrix.g_min_[j]) * n_angle;
+    int64_t index = filter_index + g * stride_g;
+    if (sum_angles) {
+      double sum = 0.0;
+      for (int a = 0; a < n_angle; ++a)
+        sum += values[a];
+      tally.results_(index, score_index, TallyResult::VALUE) += weight * sum;
+    } else {
+      for (int a = 0; a < n_out; ++a) {
+        tally.results_(index + a * stride_a, score_index, TallyResult::VALUE) +=
+          weight * values[a];
+      }
+    }
+  }
+}
+
+//! Apply one tally's deferred weights to its results and clear them
+void apply_deferred(Tally& tally, DeferredTally& d)
+{
+  int n_tally_scores = tally.scores_.size();
+  int64_t n_pairs = d.n_keys * d.n_scores;
+
+  // Each (key, score) pair writes to its own tally results, so the pairs can
+  // be applied in parallel without atomics
+#pragma omp parallel for schedule(dynamic)
+  for (int64_t ks = 0; ks < n_pairs; ++ks) {
+    int64_t key = ks / d.n_scores;
+    int score_index = ks % d.n_scores;
+    int score_bin = tally.scores_[score_index % n_tally_scores];
+    bool chi = is_ndpp_chi_score(score_bin);
+    int n_out = chi ? 1 : tally.ndpp_n_angle_;
+    bool sum_angles = chi ? false : tally.ndpp_sum_angles_;
+
+    // Filter index of the key's bins (the last key filter varies fastest)
+    int64_t base = 0;
+    int64_t rest = key;
+    for (int k = d.key_filters.size() - 1; k >= 0; --k) {
+      base += (rest % d.key_n_bins[k]) * tally.strides(d.key_filters[k]);
+      rest /= d.key_n_bins[k];
+    }
+
+    for (int m = 0; m < d.n_matrices; ++m) {
+      double* block = d.blocks[ks * d.n_matrices + m].load();
+      if (!block)
         continue;
-      int64_t index = filter_index + g * stride_g + a * stride_a;
-#pragma omp atomic
-      tally.results_(index, score_index, TallyResult::VALUE) += value;
-      value = 0.0;
+      const auto& matrix = *data::ndpp_matrices[m];
+      const auto& lay = d.layouts[m];
+      std::size_t n_grid = matrix.energy_.size();
+      for (int b = 0; b < d.n_ebins; ++b) {
+        int64_t filter_index = base;
+        if (d.energy_filter != C_NONE)
+          filter_index += b * tally.strides(d.energy_filter);
+        for (int64_t idx = lay.offset[b]; idx < lay.offset[b + 1]; ++idx) {
+          double w_lo = block[2 * idx];
+          double w_hi = block[2 * idx + 1];
+          if (w_lo == 0.0 && w_hi == 0.0)
+            continue;
+          std::size_t i = lay.i_lo[b] + (idx - lay.offset[b]);
+          if (w_lo != 0.0) {
+            add_row(matrix, i, w_lo, n_out, sum_angles, tally, filter_index,
+              score_index);
+          }
+          if (w_hi != 0.0 && i + 1 < n_grid) {
+            add_row(matrix, i + 1, w_hi, n_out, sum_angles, tally, filter_index,
+              score_index);
+          }
+          block[2 * idx] = 0.0;
+          block[2 * idx + 1] = 0.0;
+        }
+      }
     }
   }
 }
@@ -556,6 +762,27 @@ void read_ndpp_data(int n_keep)
   }
   file_close(file_id);
   data::ndpp_n_angle = n_keep;
+
+  // Number every matrix, for the deferred weights
+  data::ndpp_matrices.clear();
+  auto add = [](NdppMatrix& m) {
+    if (m.empty())
+      return;
+    m.id_ = data::ndpp_matrices.size();
+    data::ndpp_matrices.push_back(&m);
+  };
+  for (auto* tables : {&data::ndpp_nuclides, &data::ndpp_thermal}) {
+    for (auto& table : *tables) {
+      for (auto& m : table->elastic_)
+        add(m);
+      add(table->inelastic_);
+      add(table->nu_inelastic_);
+      for (auto& m : table->total_chi_)
+        add(m);
+      for (auto& m : table->prompt_chi_)
+        add(m);
+    }
+  }
 }
 
 } // namespace
@@ -610,10 +837,14 @@ void initialize_ndpp()
     read_ndpp_data(n_keep);
   }
 
-  // Check every tally that uses the library
+  // Check every tally that uses the library and set up its deferred weights
+  deferred.clear();
   for (auto& t : model::tallies) {
-    if (t->ndpp_)
+    if (t->ndpp_) {
       check_ndpp_tally(*t);
+      t->ndpp_deferred_ = deferred.size();
+      deferred.push_back(make_deferred(*t));
+    }
   }
 }
 
@@ -629,19 +860,14 @@ void score_ndpp_nonanalog(Particle& p, Tally& tally, int score_bin,
     return;
 
   bool nu = score_bin == SCORE_NDPP_NU_SCATTER;
-  int n_out = chi ? 1 : tally.ndpp_n_angle_;
-  bool sum_angles = chi ? false : tally.ndpp_sum_angles_;
-  double* buffer = scratch_buffer();
-  int g_lo = data::ndpp_group_edges.size();
-  int g_hi = -1;
+  DeferredSink sink = deferred_sink(tally, score_index, filter_index);
 
   if (i_nuclide >= 0) {
     double weight = atom_density * flux * filter_weight;
     if (chi) {
-      add_nuclide_chi(p, i_nuclide, weight, score_bin, buffer, g_lo, g_hi);
+      add_nuclide_chi(p, i_nuclide, weight, score_bin, sink);
     } else {
-      add_nuclide_scatter(
-        p, i_nuclide, weight, nu, n_out, sum_angles, buffer, g_lo, g_hi);
+      add_nuclide_scatter(p, i_nuclide, weight, nu, sink);
     }
   } else {
     if (p.material() == MATERIAL_VOID)
@@ -652,15 +878,12 @@ void score_ndpp_nonanalog(Particle& p, Tally& tally, int score_bin,
       double weight =
         material.atom_density(i, p.density_mult()) * flux * filter_weight;
       if (chi) {
-        add_nuclide_chi(p, j_nuclide, weight, score_bin, buffer, g_lo, g_hi);
+        add_nuclide_chi(p, j_nuclide, weight, score_bin, sink);
       } else {
-        add_nuclide_scatter(
-          p, j_nuclide, weight, nu, n_out, sum_angles, buffer, g_lo, g_hi);
+        add_nuclide_scatter(p, j_nuclide, weight, nu, sink);
       }
     }
   }
-
-  flush_buffer(tally, score_index, filter_index, n_out, buffer, g_lo, g_hi);
 }
 
 void score_ndpp_analog(Particle& p, Tally& tally, int score_bin,
@@ -679,19 +902,29 @@ void score_ndpp_analog(Particle& p, Tally& tally, int score_bin,
     return;
 
   bool nu = score_bin == SCORE_NDPP_NU_SCATTER;
-  int n_out = tally.ndpp_n_angle_;
-  double* buffer = scratch_buffer();
-  int g_lo = data::ndpp_group_edges.size();
-  int g_hi = -1;
-  add_nuclide_scatter(p, i_nuclide, weight * filter_weight / sigma_s, nu, n_out,
-    tally.ndpp_sum_angles_, buffer, g_lo, g_hi);
-  flush_buffer(tally, score_index, filter_index, n_out, buffer, g_lo, g_hi);
+  DeferredSink sink = deferred_sink(tally, score_index, filter_index);
+  add_nuclide_scatter(p, i_nuclide, weight * filter_weight / sigma_s, nu, sink);
+}
+
+void apply_ndpp_deferred()
+{
+  for (auto& t : model::tallies) {
+    if (!t->ndpp_ || t->ndpp_deferred_ == C_NONE)
+      continue;
+    auto& d = *deferred[t->ndpp_deferred_];
+    if (!d.dirty.load())
+      continue;
+    apply_deferred(*t, d);
+    d.dirty.store(false);
+  }
 }
 
 void free_memory_ndpp()
 {
   settings::path_ndpp_library.clear();
   data::ndpp_group_edges.clear();
+  deferred.clear();
+  data::ndpp_matrices.clear();
   data::ndpp_nuclides.clear();
   data::ndpp_thermal.clear();
   data::ndpp_n_angle = 0;

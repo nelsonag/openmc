@@ -72,27 +72,20 @@ public:
   //----------------------------------------------------------------------------
   // Methods
 
-  //! Add the data at an incoming energy into a group-by-angle buffer.
+  //! Find the grid interval bracketing an incoming energy.
   //
-  //! The data is interpolated linearly between the two grid points bracketing
-  //! E and added, times weight, into buffer[g * n_out + a] for each stored
-  //! outgoing group g and each angle a < n_out. Energies above the grid use
-  //! the last row. Energies below the grid use the first row, unless
-  //! threshold is true, in which case nothing is added (the data starts at a
-  //! reaction threshold). This method does no allocation and no virtual
-  //! dispatch, so it can run on a device as is.
+  //! The data at E is (1 - f) times row i plus f times row i + 1. Energies
+  //! above the grid use the last row (i = n - 1, f = 0). Energies below the
+  //! grid use the first row, unless threshold is true, in which case there is
+  //! no data (the data starts at a reaction threshold). This method does no
+  //! allocation and no virtual dispatch, so it can run on a device as is.
   //
   //! \param[in] E Incoming energy in [eV]
-  //! \param[in] weight Factor applied to every value added
   //! \param[in] threshold Whether energies below the grid get no data
-  //! \param[in] n_out Number of angular values per group in the buffer
-  //! \param[in] sum_angles If true, all n_angle values of a group are summed
-  //!   into the single value buffer[g] (n_out must then be 1)
-  //! \param[inout] buffer Group-by-angle buffer of size n_groups * n_out
-  //! \param[inout] g_lo Lowest group touched in the buffer so far
-  //! \param[inout] g_hi Highest group touched in the buffer so far
-  void accumulate(double E, double weight, bool threshold, int n_out,
-    bool sum_angles, double* buffer, int& g_lo, int& g_hi) const;
+  //! \param[out] i Index of the lower grid point
+  //! \param[out] f Interpolation factor toward the upper grid point
+  //! \return Whether there is data at E
+  bool locate(double E, bool threshold, std::size_t& i, double& f) const;
 
   //! Whether the matrix holds any data
   bool empty() const { return energy_.empty(); }
@@ -106,6 +99,7 @@ public:
   vector<int64_t> offset_; //!< Start of each energy's row in data_
   vector<double> data_;    //!< Stored values, flattened
   int n_angle_ {1};        //!< Number of angular values per outgoing group
+  int id_ {-1}; //!< Index in data::ndpp_matrices, or -1 if not numbered
 };
 
 //==============================================================================
@@ -204,6 +198,10 @@ extern vector<unique_ptr<NdppTable>> ndpp_nuclides;
 //! data::thermal_scatt
 extern vector<unique_ptr<NdppTable>> ndpp_thermal;
 
+//! Every matrix of ndpp_nuclides and ndpp_thermal that holds data, indexed by
+//! NdppMatrix::id_
+extern vector<NdppMatrix*> ndpp_matrices;
+
 } // namespace data
 
 //==============================================================================
@@ -258,6 +256,15 @@ void score_ndpp_nonanalog(Particle& p, Tally& tally, int score_bin,
 //! \param[in] weight Weight of the particle that scattered
 void score_ndpp_analog(Particle& p, Tally& tally, int score_bin,
   int score_index, int64_t filter_index, double filter_weight, double weight);
+
+//! Add the weights deferred by NDPP scores during a batch to the tally
+//! results.
+//
+//! NDPP scores add each event's weight to the incoming energy grid points of
+//! the matrices it uses, and the matrices are applied here, once per batch.
+//! Must be called before the batch's tally results are reduced and
+//! accumulated.
+void apply_ndpp_deferred();
 
 //! Free the memory held by the NDPP data
 void free_memory_ndpp();

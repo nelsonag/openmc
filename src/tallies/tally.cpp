@@ -1134,6 +1134,10 @@ void reduce_tally_results()
 
 void accumulate_tallies()
 {
+  // Add the matrices of NDPP scores, whose weights were deferred during the
+  // batch, to the batch's results
+  apply_ndpp_deferred();
+
 #ifdef OPENMC_MPI
   // Combine tally results onto master process
   if (mpi::n_procs > 1) {
