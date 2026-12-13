@@ -5,6 +5,9 @@
 #include <cmath> // for abs
 
 #include <fmt/core.h>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 #include "openmc/array.h"
 #include "openmc/constants.h"
@@ -637,9 +640,11 @@ DeferredSink deferred_sink(Tally& tally, int score_index, int64_t filter_index)
 }
 
 //! Add a row of a matrix, times a weight, to every outgoing group and angular
-//! bin of a tally's results
+//! bin of a tally's results, through add(filter index, score index, value)
+template<typename Add>
 void add_row(const NdppMatrix& matrix, std::size_t j, double weight, int n_out,
-  bool sum_angles, Tally& tally, int64_t filter_index, int score_index)
+  bool sum_angles, const Tally& tally, int64_t filter_index, int score_index,
+  Add& add)
 {
   if (matrix.g_max_[j] < matrix.g_min_[j])
     return;
@@ -656,70 +661,128 @@ void add_row(const NdppMatrix& matrix, std::size_t j, double weight, int n_out,
       double sum = 0.0;
       for (int a = 0; a < n_angle; ++a)
         sum += values[a];
-      tally.results_(index, score_index, TallyResult::VALUE) += weight * sum;
+      add(index, score_index, weight * sum);
     } else {
-      for (int a = 0; a < n_out; ++a) {
-        tally.results_(index + a * stride_a, score_index, TallyResult::VALUE) +=
-          weight * values[a];
-      }
+      for (int a = 0; a < n_out; ++a)
+        add(index + a * stride_a, score_index, weight * values[a]);
     }
   }
 }
 
+//! Apply the deferred weights of one (key, score) pair and one matrix through
+//! add (see add_row) and clear them
+template<typename Add>
+void apply_block(
+  const Tally& tally, DeferredTally& d, int64_t ks, int m, Add& add)
+{
+  double* block = d.blocks[ks * d.n_matrices + m].load();
+  if (!block)
+    return;
+
+  int64_t key = ks / d.n_scores;
+  int score_index = ks % d.n_scores;
+  int score_bin = tally.scores_[score_index % tally.scores_.size()];
+  bool chi = is_ndpp_chi_score(score_bin);
+  int n_out = chi ? 1 : tally.ndpp_n_angle_;
+  bool sum_angles = chi ? false : tally.ndpp_sum_angles_;
+
+  // Filter index of the key's bins (the last key filter varies fastest)
+  int64_t base = 0;
+  int64_t rest = key;
+  for (int k = d.key_filters.size() - 1; k >= 0; --k) {
+    base += (rest % d.key_n_bins[k]) * tally.strides(d.key_filters[k]);
+    rest /= d.key_n_bins[k];
+  }
+
+  const auto& matrix = *data::ndpp_matrices[m];
+  const auto& lay = d.layouts[m];
+  std::size_t n_grid = matrix.energy_.size();
+  for (int b = 0; b < d.n_ebins; ++b) {
+    int64_t filter_index = base;
+    if (d.energy_filter != C_NONE)
+      filter_index += b * tally.strides(d.energy_filter);
+    for (int64_t idx = lay.offset[b]; idx < lay.offset[b + 1]; ++idx) {
+      double w_lo = block[2 * idx];
+      double w_hi = block[2 * idx + 1];
+      if (w_lo == 0.0 && w_hi == 0.0)
+        continue;
+      std::size_t i = lay.i_lo[b] + (idx - lay.offset[b]);
+      if (w_lo != 0.0) {
+        add_row(matrix, i, w_lo, n_out, sum_angles, tally, filter_index,
+          score_index, add);
+      }
+      if (w_hi != 0.0 && i + 1 < n_grid) {
+        add_row(matrix, i + 1, w_hi, n_out, sum_angles, tally, filter_index,
+          score_index, add);
+      }
+      block[2 * idx] = 0.0;
+      block[2 * idx + 1] = 0.0;
+    }
+  }
+}
+
+//! Most memory, in [bytes], that per-thread copies of a tally's results may
+//! take when applying deferred weights
+constexpr int64_t MAX_PRIVATE_SUM_BYTES {256 * 1024 * 1024};
+
 //! Apply one tally's deferred weights to its results and clear them
 void apply_deferred(Tally& tally, DeferredTally& d)
 {
-  int n_tally_scores = tally.scores_.size();
   int64_t n_pairs = d.n_keys * d.n_scores;
+  int64_t n_work = n_pairs * d.n_matrices;
+  int n_threads = 1;
+#ifdef _OPENMP
+  n_threads = omp_get_max_threads();
+#endif
 
-  // Each (key, score) pair writes to its own tally results, so the pairs can
-  // be applied in parallel without atomics
+  // Each (key, score) pair writes to its own tally results, so with enough
+  // pairs to keep every thread busy, the pairs are applied in parallel
+  // straight into the results, without atomics
+  int64_t n_scores = tally.results_.shape(1);
+  int64_t n_values = tally.n_filter_bins() * n_scores;
+  bool enough_pairs = n_pairs >= 2 * n_threads;
+  if (n_threads == 1 || enough_pairs ||
+      n_values * n_threads * sizeof(double) > MAX_PRIVATE_SUM_BYTES) {
+    auto add = [&](int64_t index, int score_index, double value) {
+      tally.results_(index, score_index, TallyResult::VALUE) += value;
+    };
 #pragma omp parallel for schedule(dynamic)
-  for (int64_t ks = 0; ks < n_pairs; ++ks) {
-    int64_t key = ks / d.n_scores;
-    int score_index = ks % d.n_scores;
-    int score_bin = tally.scores_[score_index % n_tally_scores];
-    bool chi = is_ndpp_chi_score(score_bin);
-    int n_out = chi ? 1 : tally.ndpp_n_angle_;
-    bool sum_angles = chi ? false : tally.ndpp_sum_angles_;
-
-    // Filter index of the key's bins (the last key filter varies fastest)
-    int64_t base = 0;
-    int64_t rest = key;
-    for (int k = d.key_filters.size() - 1; k >= 0; --k) {
-      base += (rest % d.key_n_bins[k]) * tally.strides(d.key_filters[k]);
-      rest /= d.key_n_bins[k];
+    for (int64_t ks = 0; ks < n_pairs; ++ks) {
+      for (int m = 0; m < d.n_matrices; ++m)
+        apply_block(tally, d, ks, m, add);
     }
+    return;
+  }
 
-    for (int m = 0; m < d.n_matrices; ++m) {
-      double* block = d.blocks[ks * d.n_matrices + m].load();
-      if (!block)
-        continue;
-      const auto& matrix = *data::ndpp_matrices[m];
-      const auto& lay = d.layouts[m];
-      std::size_t n_grid = matrix.energy_.size();
-      for (int b = 0; b < d.n_ebins; ++b) {
-        int64_t filter_index = base;
-        if (d.energy_filter != C_NONE)
-          filter_index += b * tally.strides(d.energy_filter);
-        for (int64_t idx = lay.offset[b]; idx < lay.offset[b + 1]; ++idx) {
-          double w_lo = block[2 * idx];
-          double w_hi = block[2 * idx + 1];
-          if (w_lo == 0.0 && w_hi == 0.0)
-            continue;
-          std::size_t i = lay.i_lo[b] + (idx - lay.offset[b]);
-          if (w_lo != 0.0) {
-            add_row(matrix, i, w_lo, n_out, sum_angles, tally, filter_index,
-              score_index);
-          }
-          if (w_hi != 0.0 && i + 1 < n_grid) {
-            add_row(matrix, i + 1, w_hi, n_out, sum_angles, tally, filter_index,
-              score_index);
-          }
-          block[2 * idx] = 0.0;
-          block[2 * idx + 1] = 0.0;
-        }
+  // With few pairs (a tally over a few domains of whole materials, say),
+  // split the work over the matrices too. Several matrices write to the same
+  // results, so each thread sums into its own copy, and the copies are added
+  // to the results at the end.
+  vector<vector<double>> sums(n_threads);
+#pragma omp parallel
+  {
+    int t = 0;
+#ifdef _OPENMP
+    t = omp_get_thread_num();
+#endif
+    auto& mine = sums[t];
+    mine.assign(n_values, 0.0);
+    auto add = [&](int64_t index, int score_index, double value) {
+      mine[index * n_scores + score_index] += value;
+    };
+#pragma omp for schedule(dynamic)
+    for (int64_t w = 0; w < n_work; ++w)
+      apply_block(tally, d, w / d.n_matrices, w % d.n_matrices, add);
+
+#pragma omp for
+    for (int64_t v = 0; v < n_values; ++v) {
+      double total = 0.0;
+      for (const auto& s : sums) {
+        if (!s.empty())
+          total += s[v];
       }
+      if (total != 0.0)
+        tally.results_(v / n_scores, v % n_scores, TallyResult::VALUE) += total;
     }
   }
 }
