@@ -2,8 +2,7 @@
 
 #include <algorithm> // for max, min
 #include <atomic>
-#include <cmath>   // for abs
-#include <cstdlib> // for getenv
+#include <cmath> // for abs
 #include <mutex>
 
 #include <fmt/core.h>
@@ -774,14 +773,6 @@ struct FlightBuffer {
 
 thread_local FlightBuffer flight_buffer;
 
-//! Whether to check every merged event against a fresh evaluation (set the
-//! environment variable OPENMC_NDPP_DEBUG_MERGE; for debugging only)
-bool debug_merge()
-{
-  static const bool on = std::getenv("OPENMC_NDPP_DEBUG_MERGE") != nullptr;
-  return on;
-}
-
 //! Records what each matrix gets per unit flux, in place of adding it
 struct RecordingSink {
   vector<FlightTerm>& terms;
@@ -1207,51 +1198,6 @@ void score_ndpp_nonanalog(Particle& p, Tally& tally, int score_bin,
         same = buf.temps[e.first_temp + k] == nuclide_temp(p, nuclide(k));
       if (!same)
         continue;
-    }
-    if (debug_merge()) {
-      vector<FlightTerm> check;
-      RecordingSink rs {check};
-      bool nu_ = score_bin == SCORE_NDPP_NU_SCATTER;
-      for (int k = 0; k < n_nuclides; ++k) {
-        int j = nuclide(k);
-        double density =
-          i_nuclide >= 0 ? atom_density : mat->atom_density(k, density_mult);
-        if (chi) {
-          add_nuclide_chi(p, j, density, score_bin, rs);
-        } else {
-          add_nuclide_scatter(p, j, density, nu_, rs);
-        }
-      }
-      bool same = check.size() == static_cast<std::size_t>(e.n_terms);
-      for (int k = 0; same && k < e.n_terms; ++k) {
-        const auto& a = buf.terms[e.first_term + k];
-        same = a.matrix == check[k].matrix && a.factor == check[k].factor &&
-               a.i == check[k].i && a.f == check[k].f;
-      }
-      if (!same) {
-        static std::atomic<int> n_bad {0};
-        if (++n_bad <= 50) {
-          fmt::print(stderr,
-            "NDPP MERGE MISMATCH E={} mat={} cell={} tally={} score={} "
-            "nterms {} vs {}\n",
-            E, material, p.lowest_coord().cell(), tally.id_, score_index,
-            e.n_terms, check.size());
-          for (int k = 0; k < std::min<int>(e.n_terms, check.size()); ++k) {
-            const auto& a = buf.terms[e.first_term + k];
-            if (a.factor != check[k].factor || a.i != check[k].i)
-              fmt::print(stderr,
-                "  term {} matrix {} factor {} vs {} i {} vs {}\n", k,
-                a.matrix->id_, a.factor, check[k].factor, a.i, check[k].i);
-          }
-          for (int k = 0; k < n_nuclides; ++k) {
-            const auto& m = p.neutron_xs(nuclide(k));
-            fmt::print(stderr,
-              "  nuc {} {} el={} th={} it={} urr={} lastE={} kT={}\n",
-              nuclide(k), data::nuclides[nuclide(k)]->name_, m.elastic,
-              m.thermal, m.index_temp, m.use_ptable, m.last_E, m.last_sqrtkT);
-          }
-        }
-      }
     }
     e.flux += flux * filter_weight;
     return;
