@@ -481,9 +481,13 @@ void add_nuclide_chi(
 // "key"), per score bin and per matrix. An incoming energy filter is handled
 // apart: each of its bins only reaches the grid intervals that overlap it,
 // so a matrix stores weights for each energy bin over those intervals only.
-// The storage for a (key, score, matrix) is allocated when it is first
-// scored, so it grows with what the simulation actually scores.
+// The storage for a (key, score, matrix) is allocated in pages of grid
+// intervals when they are first scored, so it grows with what the simulation
+// actually scores.
 //==============================================================================
+
+//! Number of grid intervals in a page of deferred weights
+constexpr int64_t WEIGHT_PAGE_SIZE {32};
 
 //! Where the weights of each incoming energy bin start in a matrix's storage
 struct DeferredLayout {
@@ -515,17 +519,33 @@ struct DeferredTally {
 
   //! Storage of each (key, slot, matrix), null until first scored: two
   //! weights (lower and upper grid point) per stored interval. Matrices that
-  //! share weights (see NdppMatrix::weight_id_) use the storage of one.
-  unique_ptr<std::atomic<double*>[]> blocks;
+  //! share weights (see NdppMatrix::weight_id_) use the storage of one. The
+  //! intervals are stored in pages of WEIGHT_PAGE_SIZE, each allocated when
+  //! one of its intervals is first scored, since a domain usually reaches
+  //! only part of a grid: a block is an array of page pointers.
+  unique_ptr<std::atomic<std::atomic<double*>*>[]> blocks;
   int64_t n_blocks {0};
 
   //! Whether anything was scored since the weights were last applied
   std::atomic<bool> dirty {false};
 
+  //! Number of pages of the weights of a matrix
+  int64_t n_pages(int m) const
+  {
+    return (layouts[m].offset.back() + WEIGHT_PAGE_SIZE - 1) / WEIGHT_PAGE_SIZE;
+  }
+
   ~DeferredTally()
   {
-    for (int64_t k = 0; k < n_blocks; ++k)
-      delete[] blocks[k].load();
+    for (int64_t k = 0; k < n_blocks; ++k) {
+      auto* pages = blocks[k].load();
+      if (!pages)
+        continue;
+      int64_t n = n_pages(k % n_matrices);
+      for (int64_t p = 0; p < n; ++p)
+        delete[] pages[p].load();
+      delete[] pages;
+    }
   }
 };
 
@@ -612,7 +632,7 @@ unique_ptr<DeferredTally> make_deferred(const Tally& tally)
   }
 
   d->n_blocks = d->n_keys * d->n_slots * d->n_matrices;
-  d->blocks = make_unique<std::atomic<double*>[]>(d->n_blocks);
+  d->blocks = make_unique<std::atomic<std::atomic<double*>*>[]>(d->n_blocks);
   for (int64_t k = 0; k < d->n_blocks; ++k)
     d->blocks[k].store(nullptr);
   return d;
@@ -681,23 +701,38 @@ struct DeferredSink {
     if (idx < lay.offset[ebin] || idx >= lay.offset[ebin + 1])
       return; // cannot happen: the bin's intervals were found from its edges
 
-    // Storage for this (key, score, matrix), allocated on first use
+    // Storage for this (key, slot, matrix) and for the page of the interval,
+    // allocated on first use
     auto& slot = d.blocks[block_base + m];
-    double* block = slot.load(std::memory_order_acquire);
-    if (!block) {
-      double* fresh = new double[2 * lay.offset.back()]();
-      if (slot.compare_exchange_strong(block, fresh)) {
-        block = fresh;
+    auto* pages = slot.load(std::memory_order_acquire);
+    if (!pages) {
+      int64_t n = d.n_pages(m);
+      auto* fresh = new std::atomic<double*>[n];
+      for (int64_t p = 0; p < n; ++p)
+        fresh[p].store(nullptr, std::memory_order_relaxed);
+      if (slot.compare_exchange_strong(pages, fresh)) {
+        pages = fresh;
       } else {
         delete[] fresh;
       }
     }
+    auto& page_slot = pages[idx / WEIGHT_PAGE_SIZE];
+    double* page = page_slot.load(std::memory_order_acquire);
+    if (!page) {
+      double* fresh = new double[2 * WEIGHT_PAGE_SIZE]();
+      if (page_slot.compare_exchange_strong(page, fresh)) {
+        page = fresh;
+      } else {
+        delete[] fresh;
+      }
+    }
+    int64_t j = idx % WEIGHT_PAGE_SIZE;
 
 #pragma omp atomic
-    block[2 * idx] += weight * (1.0 - f);
+    page[2 * j] += weight * (1.0 - f);
     if (f > 0.0) {
 #pragma omp atomic
-      block[2 * idx + 1] += weight * f;
+      page[2 * j + 1] += weight * f;
     }
   }
 };
@@ -946,8 +981,8 @@ template<typename Add>
 void apply_block(
   const Tally& tally, DeferredTally& d, int64_t ks, int m, Add& add)
 {
-  double* block = d.blocks[ks * d.n_matrices + m].load();
-  if (!block)
+  auto* pages = d.blocks[ks * d.n_matrices + m].load();
+  if (!pages)
     return;
 
   int64_t key = ks / d.n_slots;
@@ -980,8 +1015,15 @@ void apply_block(
       if (d.energy_filter != C_NONE)
         filter_index += b * tally.strides(d.energy_filter);
       for (int64_t idx = lay.offset[b]; idx < lay.offset[b + 1]; ++idx) {
-        double w_lo = block[2 * idx];
-        double w_hi = block[2 * idx + 1];
+        const double* page = pages[idx / WEIGHT_PAGE_SIZE].load();
+        if (!page) {
+          // Skip to the last interval of the page
+          idx = (idx / WEIGHT_PAGE_SIZE + 1) * WEIGHT_PAGE_SIZE - 1;
+          continue;
+        }
+        int64_t j = idx % WEIGHT_PAGE_SIZE;
+        double w_lo = page[2 * j];
+        double w_hi = page[2 * j + 1];
         if (w_lo == 0.0 && w_hi == 0.0)
           continue;
         std::size_t i = lay.i_lo[b] + (idx - lay.offset[b]);
@@ -998,7 +1040,12 @@ void apply_block(
   }
 
   // Clear the weights for the next batch
-  std::fill(block, block + 2 * lay.offset.back(), 0.0);
+  int64_t n = d.n_pages(m);
+  for (int64_t p = 0; p < n; ++p) {
+    double* page = pages[p].load();
+    if (page)
+      std::fill(page, page + 2 * WEIGHT_PAGE_SIZE, 0.0);
+  }
 }
 
 //! Most memory, in [bytes], that per-thread copies of a tally's results may
