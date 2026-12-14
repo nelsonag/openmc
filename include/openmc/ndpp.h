@@ -116,6 +116,13 @@ public:
   vector<double> data_;    //!< Stored values, flattened
   int n_angle_ {1};        //!< Number of angular values per outgoing group
   int id_ {-1}; //!< Index in data::ndpp_matrices, or -1 if not numbered
+  //! Index of the matrix whose deferred weights this one shares (its own
+  //! index, except for inelastic data with yields, which shares those of the
+  //! plain inelastic data)
+  int weight_id_ {-1};
+  //! For plain inelastic data, the inelastic data with yields of the same
+  //! nuclide, whose rows a nu-scatter score applies to the shared weights
+  const NdppMatrix* nu_partner_ {nullptr};
 
   //! For each temperature index of the nuclide's cross sections, the index
   //! of the last point of energy_ at or below each point of the nuclide's

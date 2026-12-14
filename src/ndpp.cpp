@@ -501,8 +501,19 @@ struct DeferredTally {
   int n_matrices {0};         //!< Number of matrices in the library
   vector<DeferredLayout> layouts; //!< Layout of each matrix's weights
 
-  //! Storage of each (key, score, matrix), null until first scored: two
-  //! weights (lower and upper grid point) per stored interval
+  //! Score bins that add the same weights share them: ndpp-scatter and
+  //! ndpp-nu-scatter of a nuclide weight the same matrices (or, for the
+  //! inelastic data, matrices on the same grid) by the same amounts, and only
+  //! differ in the rows applied at the end of a batch. Each score bin belongs
+  //! to a slot, and only the first score bin of a slot adds weights.
+  int n_slots {0};
+  vector<int> slot;                //!< Slot of each score bin
+  vector<bool> adds;               //!< Whether each score bin adds weights
+  vector<vector<int>> slot_scores; //!< Score bins of each slot
+
+  //! Storage of each (key, slot, matrix), null until first scored: two
+  //! weights (lower and upper grid point) per stored interval. Matrices that
+  //! share weights (see NdppMatrix::weight_id_) use the storage of one.
   unique_ptr<std::atomic<double*>[]> blocks;
   int64_t n_blocks {0};
 
@@ -555,6 +566,30 @@ unique_ptr<DeferredTally> make_deferred(const Tally& tally)
   }
   d->n_scores = tally.scores_.size() * tally.nuclides_.size();
 
+  // Slots: per nuclide bin, one shared by the scattering scores, and one for
+  // each fission spectrum score
+  int n_tally_scores = tally.scores_.size();
+  d->slot.resize(d->n_scores);
+  d->adds.resize(d->n_scores);
+  for (int nb = 0; nb < tally.nuclides_.size(); ++nb) {
+    int scatter_slot = -1;
+    for (int j = 0; j < n_tally_scores; ++j) {
+      int score_index = nb * n_tally_scores + j;
+      bool shared = !is_ndpp_chi_score(tally.scores_[j]);
+      if (shared && scatter_slot >= 0) {
+        d->slot[score_index] = scatter_slot;
+        d->adds[score_index] = false;
+      } else {
+        d->slot[score_index] = d->n_slots++;
+        d->adds[score_index] = true;
+        d->slot_scores.emplace_back();
+        if (shared)
+          scatter_slot = d->slot[score_index];
+      }
+      d->slot_scores[d->slot[score_index]].push_back(score_index);
+    }
+  }
+
   // Layout of each matrix: the grid intervals each energy bin reaches
   d->n_matrices = data::ndpp_matrices.size();
   d->layouts.resize(d->n_matrices);
@@ -574,7 +609,7 @@ unique_ptr<DeferredTally> make_deferred(const Tally& tally)
     }
   }
 
-  d->n_blocks = d->n_keys * d->n_scores * d->n_matrices;
+  d->n_blocks = d->n_keys * d->n_slots * d->n_matrices;
   d->blocks = make_unique<std::atomic<double*>[]>(d->n_blocks);
   for (int64_t k = 0; k < d->n_blocks; ++k)
     d->blocks[k].store(nullptr);
@@ -636,13 +671,14 @@ struct DeferredSink {
   //! Add a weight at a located grid position of a matrix
   void add(const NdppMatrix& matrix, std::size_t i, double f, double weight)
   {
-    const auto& lay = d.layouts[matrix.id_];
+    int m = matrix.weight_id_;
+    const auto& lay = d.layouts[m];
     int64_t idx = lay.offset[ebin] + (static_cast<int64_t>(i) - lay.i_lo[ebin]);
     if (idx < lay.offset[ebin] || idx >= lay.offset[ebin + 1])
       return; // cannot happen: the bin's intervals were found from its edges
 
     // Storage for this (key, score, matrix), allocated on first use
-    auto& slot = d.blocks[block_base + matrix.id_];
+    auto& slot = d.blocks[block_base + m];
     double* block = slot.load(std::memory_order_acquire);
     if (!block) {
       double* fresh = new double[2 * lay.offset.back()]();
@@ -678,7 +714,7 @@ DeferredSink deferred_sink(Tally& tally, int score_index, int64_t filter_index)
   }
   if (!d.dirty.load(std::memory_order_relaxed))
     d.dirty.store(true, std::memory_order_relaxed);
-  return {d, (key * d.n_scores + score_index) * d.n_matrices, ebin};
+  return {d, (key * d.n_slots + d.slot[score_index]) * d.n_matrices, ebin};
 }
 
 //==============================================================================
@@ -851,12 +887,8 @@ void apply_block(
   if (!block)
     return;
 
-  int64_t key = ks / d.n_scores;
-  int score_index = ks % d.n_scores;
-  int score_bin = tally.scores_[score_index % tally.scores_.size()];
-  bool chi = is_ndpp_chi_score(score_bin);
-  int n_out = chi ? 1 : tally.ndpp_n_angle_;
-  bool sum_angles = chi ? false : tally.ndpp_sum_angles_;
+  int64_t key = ks / d.n_slots;
+  const auto& scores = d.slot_scores[ks % d.n_slots];
 
   // Filter index of the key's bins (the last key filter varies fastest)
   int64_t base = 0;
@@ -866,31 +898,44 @@ void apply_block(
     rest /= d.key_n_bins[k];
   }
 
-  const auto& matrix = *data::ndpp_matrices[m];
+  const auto& stored = *data::ndpp_matrices[m];
   const auto& lay = d.layouts[m];
-  std::size_t n_grid = matrix.energy_.size();
-  for (int b = 0; b < d.n_ebins; ++b) {
-    int64_t filter_index = base;
-    if (d.energy_filter != C_NONE)
-      filter_index += b * tally.strides(d.energy_filter);
-    for (int64_t idx = lay.offset[b]; idx < lay.offset[b + 1]; ++idx) {
-      double w_lo = block[2 * idx];
-      double w_hi = block[2 * idx + 1];
-      if (w_lo == 0.0 && w_hi == 0.0)
-        continue;
-      std::size_t i = lay.i_lo[b] + (idx - lay.offset[b]);
-      if (w_lo != 0.0) {
-        add_row(matrix, i, w_lo, n_out, sum_angles, tally, filter_index,
-          score_index, add);
+  std::size_t n_grid = stored.energy_.size();
+  for (int score_index : scores) {
+    // The rows each score applies: the weights of the inelastic data with
+    // yields are stored with those of the plain inelastic data
+    int score_bin = tally.scores_[score_index % tally.scores_.size()];
+    bool chi = is_ndpp_chi_score(score_bin);
+    int n_out = chi ? 1 : tally.ndpp_n_angle_;
+    bool sum_angles = chi ? false : tally.ndpp_sum_angles_;
+    const NdppMatrix* matrix = &stored;
+    if (score_bin == SCORE_NDPP_NU_SCATTER && stored.nu_partner_)
+      matrix = stored.nu_partner_;
+
+    for (int b = 0; b < d.n_ebins; ++b) {
+      int64_t filter_index = base;
+      if (d.energy_filter != C_NONE)
+        filter_index += b * tally.strides(d.energy_filter);
+      for (int64_t idx = lay.offset[b]; idx < lay.offset[b + 1]; ++idx) {
+        double w_lo = block[2 * idx];
+        double w_hi = block[2 * idx + 1];
+        if (w_lo == 0.0 && w_hi == 0.0)
+          continue;
+        std::size_t i = lay.i_lo[b] + (idx - lay.offset[b]);
+        if (w_lo != 0.0) {
+          add_row(*matrix, i, w_lo, n_out, sum_angles, tally, filter_index,
+            score_index, add);
+        }
+        if (w_hi != 0.0 && i + 1 < n_grid) {
+          add_row(*matrix, i + 1, w_hi, n_out, sum_angles, tally, filter_index,
+            score_index, add);
+        }
       }
-      if (w_hi != 0.0 && i + 1 < n_grid) {
-        add_row(matrix, i + 1, w_hi, n_out, sum_angles, tally, filter_index,
-          score_index, add);
-      }
-      block[2 * idx] = 0.0;
-      block[2 * idx + 1] = 0.0;
     }
   }
+
+  // Clear the weights for the next batch
+  std::fill(block, block + 2 * lay.offset.back(), 0.0);
 }
 
 //! Most memory, in [bytes], that per-thread copies of a tally's results may
@@ -900,7 +945,7 @@ constexpr int64_t MAX_PRIVATE_SUM_BYTES {256 * 1024 * 1024};
 //! Apply one tally's deferred weights to its results and clear them
 void apply_deferred(Tally& tally, DeferredTally& d)
 {
-  int64_t n_pairs = d.n_keys * d.n_scores;
+  int64_t n_pairs = d.n_keys * d.n_slots;
   int64_t n_work = n_pairs * d.n_matrices;
   int n_threads = 1;
 #ifdef _OPENMP
@@ -1084,6 +1129,8 @@ void read_ndpp_data(int n_keep)
     if (m.empty())
       return;
     m.id_ = data::ndpp_matrices.size();
+    m.weight_id_ = m.id_;
+    m.nu_partner_ = nullptr;
     data::ndpp_matrices.push_back(&m);
   };
   for (auto* tables : {&data::ndpp_nuclides, &data::ndpp_thermal}) {
@@ -1092,6 +1139,12 @@ void read_ndpp_data(int n_keep)
         add(m);
       add(table->inelastic_);
       add(table->nu_inelastic_);
+      // The inelastic data with and without yields are on the same grid and
+      // weighted alike, so they share deferred weights
+      if (!table->inelastic_.empty() && !table->nu_inelastic_.empty()) {
+        table->nu_inelastic_.weight_id_ = table->inelastic_.id_;
+        table->inelastic_.nu_partner_ = &table->nu_inelastic_;
+      }
       for (auto& m : table->total_chi_)
         add(m);
       for (auto& m : table->prompt_chi_)
@@ -1170,6 +1223,10 @@ void score_ndpp_nonanalog(Particle& p, Tally& tally, int score_bin,
   double atom_density, double flux)
 {
   if (!p.type().is_neutron())
+    return;
+
+  // Score bins that share another one's weights add nothing themselves
+  if (!deferred[tally.ndpp_deferred_]->adds[score_index])
     return;
 
   bool chi = is_ndpp_chi_score(score_bin);
@@ -1255,6 +1312,9 @@ void score_ndpp_analog(Particle& p, Tally& tally, int score_bin,
   // Each scattering event contributes the outgoing distribution expected for
   // a scatter off the nuclide that was hit: its scattering matrix divided by
   // its scattering cross section
+  if (!deferred[tally.ndpp_deferred_]->adds[score_index])
+    return;
+
   int i_nuclide = p.event_nuclide();
   const auto& micro = p.neutron_xs(i_nuclide);
   double sigma_s = micro.total - micro.absorption;
