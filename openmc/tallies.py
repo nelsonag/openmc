@@ -3825,6 +3825,9 @@ class Tallies(cv.CheckedList):
     ndpp_library : str or os.PathLike, optional
         Path to the NDPP library that tallies with NDPP scores (such as
         ``'ndpp-scatter'``) are computed from
+    ndpp_deferred_memory : float, optional
+        Most memory, in [MB], that NDPP tallies may use to defer their work to
+        the end of each batch. Defaults to 4000 MB in the solver.
 
     Attributes
     ----------
@@ -3833,12 +3836,23 @@ class Tallies(cv.CheckedList):
         ``'ndpp-scatter'``) are computed from. The library is an HDF5 file
         made by NDPP for the nuclides and thermal scattering tables of the
         model and for the outgoing energy group structure of the tallies.
+    ndpp_deferred_memory : float or None
+        Most memory, in [MB], that NDPP tallies may use to defer their work to
+        the end of each batch. NDPP tallies with track-length or collision
+        estimators collect weights on the library's incoming energy grid of
+        each nuclide and domain, and add the scattering matrix rows once per
+        batch. Once this memory is used, the remaining events add their rows
+        directly, which is slower per event but needs no storage. This
+        matters for tallies over thousands of domains. If None, the solver's
+        default of 4000 MB applies.
 
     """
 
-    def __init__(self, tallies=None, ndpp_library=None):
+    def __init__(self, tallies=None, ndpp_library=None,
+                 ndpp_deferred_memory=None):
         super().__init__(Tally, 'tallies collection')
         self.ndpp_library = ndpp_library
+        self.ndpp_deferred_memory = ndpp_deferred_memory
         if tallies is not None:
             self += tallies
 
@@ -3852,6 +3866,18 @@ class Tallies(cv.CheckedList):
             cv.check_type('NDPP library', ndpp_library, (str, PathLike))
             ndpp_library = input_path(ndpp_library)
         self._ndpp_library = ndpp_library
+
+    @property
+    def ndpp_deferred_memory(self) -> float | None:
+        return self._ndpp_deferred_memory
+
+    @ndpp_deferred_memory.setter
+    def ndpp_deferred_memory(self, memory):
+        if memory is not None:
+            cv.check_type('NDPP deferred memory', memory, Real)
+            cv.check_greater_than('NDPP deferred memory', memory, 0.0,
+                                  equality=True)
+        self._ndpp_deferred_memory = memory
 
     def append(self, tally, merge=False):
         """Append tally to collection
@@ -3966,6 +3992,9 @@ class Tallies(cv.CheckedList):
         if self.ndpp_library is not None:
             subelement = ET.SubElement(element, "ndpp_library")
             subelement.text = str(self.ndpp_library)
+        if self.ndpp_deferred_memory is not None:
+            subelement = ET.SubElement(element, "ndpp_deferred_memory")
+            subelement.text = str(self.ndpp_deferred_memory)
 
         # Clean the indentation in the file to be user-readable
         clean_indentation(element)
@@ -4038,7 +4067,11 @@ class Tallies(cv.CheckedList):
             tallies.append(tally)
 
         ndpp_library = get_text(elem, 'ndpp_library')
-        return cls(tallies, ndpp_library=ndpp_library)
+        ndpp_deferred_memory = get_text(elem, 'ndpp_deferred_memory')
+        if ndpp_deferred_memory is not None:
+            ndpp_deferred_memory = float(ndpp_deferred_memory)
+        return cls(tallies, ndpp_library=ndpp_library,
+                   ndpp_deferred_memory=ndpp_deferred_memory)
 
     @classmethod
     def from_xml(cls, path='tallies.xml'):

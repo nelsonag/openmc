@@ -201,6 +201,10 @@ namespace settings {
 //! Path to the NDPP library given in tallies.xml; empty if none was given
 extern std::string path_ndpp_library;
 
+//! Most memory, in [MB], that the weights of NDPP tallies deferred to the end
+//! of a batch may take; past it, NDPP tallies add their rows directly
+extern double ndpp_deferred_memory;
+
 } // namespace settings
 
 namespace data {

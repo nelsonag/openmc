@@ -37,6 +37,7 @@ namespace openmc {
 
 namespace settings {
 std::string path_ndpp_library;
+double ndpp_deferred_memory {4000.0};
 } // namespace settings
 
 namespace data {
@@ -481,19 +482,41 @@ void add_nuclide_chi(
 // "key"), per score bin and per matrix. An incoming energy filter is handled
 // apart: each of its bins only reaches the grid intervals that overlap it,
 // so a matrix stores weights for each energy bin over those intervals only.
-// The storage for a (key, score, matrix) is allocated in pages of grid
-// intervals when they are first scored, so it grows with what the simulation
-// actually scores.
+// One weight is kept per grid point. The storage for a (key, score, matrix)
+// is allocated in pages of grid points when they are first scored, so it
+// grows with what the simulation actually scores. All deferred weights
+// together may take at most settings::ndpp_deferred_memory: once that is
+// reached, an event whose weights have no storage yet adds its rows to the
+// tally directly, as it would without deferring. Deferring pays off where a
+// domain gets many events per batch (a few domains of whole assemblies, say);
+// with thousands of small domains, each with few events per batch, the
+// storage would grow with the number of domains times the grids of their
+// nuclides, while adding rows directly costs little.
 //==============================================================================
 
-//! Number of grid intervals in a page of deferred weights
-constexpr int64_t WEIGHT_PAGE_SIZE {32};
+//! Number of grid points in a page of deferred weights
+constexpr int64_t WEIGHT_PAGE_SIZE {64};
+
+//! Memory, in [bytes], taken by all deferred weights
+std::atomic<int64_t> deferred_bytes {0};
+
+//! Take n bytes of the memory allowed for deferred weights, if available
+bool reserve_deferred_bytes(int64_t n)
+{
+  int64_t limit = static_cast<int64_t>(settings::ndpp_deferred_memory * 1.0e6);
+  int64_t used = deferred_bytes.load(std::memory_order_relaxed);
+  do {
+    if (used + n > limit)
+      return false;
+  } while (!deferred_bytes.compare_exchange_weak(used, used + n));
+  return true;
+}
 
 //! Where the weights of each incoming energy bin start in a matrix's storage
 struct DeferredLayout {
-  vector<int> i_lo;       //!< First grid interval each energy bin reaches
-  vector<int64_t> offset; //!< Start of each energy bin's intervals; the last
-                          //!< entry is the number of intervals stored
+  vector<int> i_lo;       //!< First grid point each energy bin reaches
+  vector<int64_t> offset; //!< Start of each energy bin's points; the last
+                          //!< entry is the number of points stored
 };
 
 //! Deferred weights of one tally
@@ -517,12 +540,12 @@ struct DeferredTally {
   vector<bool> adds;               //!< Whether each score bin adds weights
   vector<vector<int>> slot_scores; //!< Score bins of each slot
 
-  //! Storage of each (key, slot, matrix), null until first scored: two
-  //! weights (lower and upper grid point) per stored interval. Matrices that
-  //! share weights (see NdppMatrix::weight_id_) use the storage of one. The
-  //! intervals are stored in pages of WEIGHT_PAGE_SIZE, each allocated when
-  //! one of its intervals is first scored, since a domain usually reaches
-  //! only part of a grid: a block is an array of page pointers.
+  //! Storage of each (key, slot, matrix), null until first scored: one
+  //! weight per stored grid point. Matrices that share weights (see
+  //! NdppMatrix::weight_id_) use the storage of one. The points are stored in
+  //! pages of WEIGHT_PAGE_SIZE, each allocated when one of its points is
+  //! first scored, since a domain usually reaches only part of a grid: a
+  //! block is an array of page pointers.
   unique_ptr<std::atomic<std::atomic<double*>*>[]> blocks;
   int64_t n_blocks {0};
 
@@ -626,8 +649,10 @@ unique_ptr<DeferredTally> make_deferred(const Tally& tally)
         lo = interval_index(matrix, efilt->bins()[b]);
         hi = interval_index(matrix, efilt->bins()[b + 1]);
       }
+      // The bin's intervals lo to hi reach the grid points lo to hi + 1
+      int last = std::min(hi + 1, static_cast<int>(matrix.energy_.size()) - 1);
       lay.i_lo.push_back(lo);
-      lay.offset.push_back(lay.offset.back() + std::max(hi - lo + 1, 0));
+      lay.offset.push_back(lay.offset.back() + std::max(last - lo + 1, 0));
     }
   }
 
@@ -673,10 +698,35 @@ bool locate_cached(vector<CachedLocation>& cache, const NdppMatrix& matrix,
   return c.found;
 }
 
+template<typename Add>
+void add_row(const NdppMatrix& matrix, std::size_t j, double weight, int n_out,
+  bool sum_angles, const Tally& tally, int64_t filter_index, int score_index,
+  Add& add);
+
+//! The rows a score bin of a tally applies for weights stored with matrix m,
+//! and how: the weights of the inelastic data with yields are stored with
+//! those of the plain inelastic data
+const NdppMatrix& score_matrix(
+  const Tally& tally, int score_index, int m, int& n_out, bool& sum_angles)
+{
+  const auto& stored = *data::ndpp_matrices[m];
+  int score_bin = tally.scores_[score_index % tally.scores_.size()];
+  bool chi = is_ndpp_chi_score(score_bin);
+  n_out = chi ? 1 : tally.ndpp_n_angle_;
+  sum_angles = chi ? false : tally.ndpp_sum_angles_;
+  if (score_bin == SCORE_NDPP_NU_SCATTER && stored.nu_partner_)
+    return *stored.nu_partner_;
+  return stored;
+}
+
 struct DeferredSink {
   DeferredTally& d;
-  int64_t block_base; //!< Index of the (key, score) blocks
-  int ebin;           //!< Incoming energy bin of the event
+  Tally* tally;         //!< Tally scored
+  int64_t filter_index; //!< Filter bin of the event (outgoing group and
+                        //!< angular bins at 0)
+  int slot;             //!< Slot of the score bin
+  int64_t block_base;   //!< Index of the (key, slot) blocks
+  int ebin;             //!< Incoming energy bin of the event
   //! The thread's location cache (see locate_cached), set before use as a
   //! sink
   vector<CachedLocation>* locations {nullptr};
@@ -699,41 +749,75 @@ struct DeferredSink {
     const auto& lay = d.layouts[m];
     int64_t idx = lay.offset[ebin] + (static_cast<int64_t>(i) - lay.i_lo[ebin]);
     if (idx < lay.offset[ebin] || idx >= lay.offset[ebin + 1])
-      return; // cannot happen: the bin's intervals were found from its edges
+      return; // cannot happen: the bin's points were found from its edges
 
-    // Storage for this (key, slot, matrix) and for the page of the interval,
-    // allocated on first use
-    auto& slot = d.blocks[block_base + m];
-    auto* pages = slot.load(std::memory_order_acquire);
+    add_point(m, i, idx, weight * (1.0 - f));
+    if (f > 0.0 && idx + 1 < lay.offset[ebin + 1])
+      add_point(m, i + 1, idx + 1, weight * f);
+  }
+
+  //! Add a weight at stored point idx (grid point i) of matrix m, or add its
+  //! rows to the tally directly if the point has no storage and the memory
+  //! for deferred weights is used up
+  void add_point(int m, std::size_t i, int64_t idx, double weight)
+  {
+    double* page = find_page(m, idx);
+    if (page) {
+#pragma omp atomic
+      page[idx % WEIGHT_PAGE_SIZE] += weight;
+      return;
+    }
+
+    auto add_value = [this](int64_t index, int score_index, double value) {
+#pragma omp atomic
+      tally->results_(index, score_index, TallyResult::VALUE) += value;
+    };
+    for (int score_index : d.slot_scores[slot]) {
+      int n_out;
+      bool sum_angles;
+      const auto& rows =
+        score_matrix(*tally, score_index, m, n_out, sum_angles);
+      add_row(rows, i, weight, n_out, sum_angles, *tally, filter_index,
+        score_index, add_value);
+    }
+  }
+
+  //! The page holding stored point idx of matrix m, allocated on first use
+  //! if memory allows, or null
+  double* find_page(int m, int64_t idx)
+  {
+    auto& slot_pages = d.blocks[block_base + m];
+    auto* pages = slot_pages.load(std::memory_order_acquire);
     if (!pages) {
       int64_t n = d.n_pages(m);
+      int64_t bytes = n * sizeof(std::atomic<double*>);
+      if (!reserve_deferred_bytes(bytes))
+        return nullptr;
       auto* fresh = new std::atomic<double*>[n];
       for (int64_t p = 0; p < n; ++p)
         fresh[p].store(nullptr, std::memory_order_relaxed);
-      if (slot.compare_exchange_strong(pages, fresh)) {
+      if (slot_pages.compare_exchange_strong(pages, fresh)) {
         pages = fresh;
       } else {
         delete[] fresh;
+        deferred_bytes -= bytes;
       }
     }
     auto& page_slot = pages[idx / WEIGHT_PAGE_SIZE];
     double* page = page_slot.load(std::memory_order_acquire);
     if (!page) {
-      double* fresh = new double[2 * WEIGHT_PAGE_SIZE]();
+      int64_t bytes = WEIGHT_PAGE_SIZE * sizeof(double);
+      if (!reserve_deferred_bytes(bytes))
+        return nullptr;
+      double* fresh = new double[WEIGHT_PAGE_SIZE]();
       if (page_slot.compare_exchange_strong(page, fresh)) {
         page = fresh;
       } else {
         delete[] fresh;
+        deferred_bytes -= bytes;
       }
     }
-    int64_t j = idx % WEIGHT_PAGE_SIZE;
-
-#pragma omp atomic
-    page[2 * j] += weight * (1.0 - f);
-    if (f > 0.0) {
-#pragma omp atomic
-      page[2 * j + 1] += weight * f;
-    }
+    return page;
   }
 };
 
@@ -753,7 +837,9 @@ DeferredSink deferred_sink(Tally& tally, int score_index, int64_t filter_index)
   }
   if (!d.dirty.load(std::memory_order_relaxed))
     d.dirty.store(true, std::memory_order_relaxed);
-  return {d, (key * d.n_slots + d.slot[score_index]) * d.n_matrices, ebin};
+  int slot = d.slot[score_index];
+  return {d, &tally, filter_index, slot,
+    (key * d.n_slots + slot) * d.n_matrices, ebin};
 }
 
 //==============================================================================
@@ -996,20 +1082,11 @@ void apply_block(
     rest /= d.key_n_bins[k];
   }
 
-  const auto& stored = *data::ndpp_matrices[m];
   const auto& lay = d.layouts[m];
-  std::size_t n_grid = stored.energy_.size();
   for (int score_index : scores) {
-    // The rows each score applies: the weights of the inelastic data with
-    // yields are stored with those of the plain inelastic data
-    int score_bin = tally.scores_[score_index % tally.scores_.size()];
-    bool chi = is_ndpp_chi_score(score_bin);
-    int n_out = chi ? 1 : tally.ndpp_n_angle_;
-    bool sum_angles = chi ? false : tally.ndpp_sum_angles_;
-    const NdppMatrix* matrix = &stored;
-    if (score_bin == SCORE_NDPP_NU_SCATTER && stored.nu_partner_)
-      matrix = stored.nu_partner_;
-
+    int n_out;
+    bool sum_angles;
+    const auto& matrix = score_matrix(tally, score_index, m, n_out, sum_angles);
     for (int b = 0; b < d.n_ebins; ++b) {
       int64_t filter_index = base;
       if (d.energy_filter != C_NONE)
@@ -1017,24 +1094,16 @@ void apply_block(
       for (int64_t idx = lay.offset[b]; idx < lay.offset[b + 1]; ++idx) {
         const double* page = pages[idx / WEIGHT_PAGE_SIZE].load();
         if (!page) {
-          // Skip to the last interval of the page
+          // Skip to the last point of the page
           idx = (idx / WEIGHT_PAGE_SIZE + 1) * WEIGHT_PAGE_SIZE - 1;
           continue;
         }
-        int64_t j = idx % WEIGHT_PAGE_SIZE;
-        double w_lo = page[2 * j];
-        double w_hi = page[2 * j + 1];
-        if (w_lo == 0.0 && w_hi == 0.0)
+        double w = page[idx % WEIGHT_PAGE_SIZE];
+        if (w == 0.0)
           continue;
         std::size_t i = lay.i_lo[b] + (idx - lay.offset[b]);
-        if (w_lo != 0.0) {
-          add_row(*matrix, i, w_lo, n_out, sum_angles, tally, filter_index,
-            score_index, add);
-        }
-        if (w_hi != 0.0 && i + 1 < n_grid) {
-          add_row(*matrix, i + 1, w_hi, n_out, sum_angles, tally, filter_index,
-            score_index, add);
-        }
+        add_row(matrix, i, w, n_out, sum_angles, tally, filter_index,
+          score_index, add);
       }
     }
   }
@@ -1044,7 +1113,7 @@ void apply_block(
   for (int64_t p = 0; p < n; ++p) {
     double* page = pages[p].load();
     if (page)
-      std::fill(page, page + 2 * WEIGHT_PAGE_SIZE, 0.0);
+      std::fill(page, page + WEIGHT_PAGE_SIZE, 0.0);
   }
 }
 
@@ -1319,6 +1388,7 @@ void initialize_ndpp()
   // Anything buffered or cached for an earlier setup is discarded.
   ++library_generation;
   deferred.clear();
+  deferred_bytes = 0;
   for (auto& t : model::tallies) {
     if (t->ndpp_) {
       check_ndpp_tally(*t);
@@ -1465,8 +1535,10 @@ void apply_ndpp_deferred()
 void free_memory_ndpp()
 {
   settings::path_ndpp_library.clear();
+  settings::ndpp_deferred_memory = 4000.0;
   data::ndpp_group_edges.clear();
   deferred.clear();
+  deferred_bytes = 0;
   data::ndpp_matrices.clear();
   data::ndpp_nuclides.clear();
   data::ndpp_thermal.clear();

@@ -176,14 +176,19 @@ def _split_cells(model):
     model.geometry = openmc.Geometry(cells)
 
 
-@pytest.mark.parametrize('estimator, event_based, split', [
-    ('tracklength', False, False), ('collision', False, False),
-    ('tracklength', True, False), ('tracklength', False, True),
-    ('tracklength', True, True)])
-def test_ndpp_scores(model, estimator, event_based, split):
+# memory: most memory for deferred weights in [MB]; 0 adds every row
+# directly, and a few kB defers some events and adds the rest directly
+@pytest.mark.parametrize('estimator, event_based, split, memory', [
+    ('tracklength', False, False, None), ('collision', False, False, None),
+    ('tracklength', True, False, None), ('tracklength', False, True, None),
+    ('tracklength', True, True, None), ('tracklength', False, False, 0.0),
+    ('collision', False, False, 0.0), ('tracklength', False, True, 0.004),
+    ('tracklength', True, True, 0.004)])
+def test_ndpp_scores(model, estimator, event_based, split, memory):
     model.settings.event_based = event_based
     if split:
         _split_cells(model)
+    model.tallies.ndpp_deferred_memory = memory
     sp_path = _run(model)
     with openmc.StatePoint(sp_path) as sp:
         def values(name, score, nuclide=None):
@@ -319,7 +324,14 @@ def test_ndpp_tallies_xml(run_in_tmpdir):
     tallies.export_to_xml()
     new = openmc.Tallies.from_xml()
     assert new.ndpp_library.name == 'ndpp.h5'
+    assert new.ndpp_deferred_memory is None
     assert new[0].scores == ['ndpp-scatter']
+
+    tallies.ndpp_deferred_memory = 250.0
+    tallies.export_to_xml()
+    assert openmc.Tallies.from_xml().ndpp_deferred_memory == 250.0
+    with pytest.raises(ValueError):
+        tallies.ndpp_deferred_memory = -1.0
 
     assert openmc.Tallies().ndpp_library is None
     with pytest.raises(TypeError):

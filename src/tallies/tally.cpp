@@ -1045,6 +1045,14 @@ void read_tallies_xml(pugi::xml_node root)
     settings::path_ndpp_library =
       get_node_value(root, "ndpp_library", false, true);
   }
+  if (check_for_node(root, "ndpp_deferred_memory")) {
+    settings::ndpp_deferred_memory =
+      std::stod(get_node_value(root, "ndpp_deferred_memory"));
+    if (settings::ndpp_deferred_memory < 0.0) {
+      fatal_error("The NDPP deferred memory in tallies.xml must not be "
+                  "negative.");
+    }
+  }
 
   // ==========================================================================
   // READ FILTER DATA
