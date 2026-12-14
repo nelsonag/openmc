@@ -3,6 +3,8 @@
 #include <algorithm> // for max, min
 #include <atomic>
 #include <cmath> // for abs
+#include <cstdint>
+#include <cstring> // for memcpy
 #include <mutex>
 
 #include <fmt/core.h>
@@ -630,19 +632,17 @@ struct CachedLocation {
 //! an earlier load are never used
 int library_generation {0};
 
-//! Last location found in each matrix, by matrix id, for each thread. A
-//! particle's energy only changes at collisions, so every track segment
-//! between two collisions, in every tally, locates the same energy.
-thread_local vector<CachedLocation> location_cache;
-
 //! Locate an energy in a matrix (see NdppMatrix::locate), reusing the last
-//! location found in that matrix by this thread if it was at the same energy
-bool locate_cached(const NdppMatrix& matrix, double E, bool threshold,
-  GridHint hint, std::size_t& i, double& f)
+//! location found in that matrix if it was at the same energy. The cache
+//! holds the last location found in each matrix, by matrix id, for one
+//! thread: a particle's energy only changes at collisions, so the tallies
+//! and materials scored between two collisions locate the same energy.
+bool locate_cached(vector<CachedLocation>& cache, const NdppMatrix& matrix,
+  double E, bool threshold, GridHint hint, std::size_t& i, double& f)
 {
-  if (location_cache.size() != data::ndpp_matrices.size())
-    location_cache.assign(data::ndpp_matrices.size(), CachedLocation {});
-  auto& c = location_cache[matrix.id_];
+  if (cache.size() != data::ndpp_matrices.size())
+    cache.assign(data::ndpp_matrices.size(), CachedLocation {});
+  auto& c = cache[matrix.id_];
   if (c.E != E || c.generation != library_generation) {
     c.E = E;
     c.generation = library_generation;
@@ -657,13 +657,17 @@ struct DeferredSink {
   DeferredTally& d;
   int64_t block_base; //!< Index of the (key, score) blocks
   int ebin;           //!< Incoming energy bin of the event
+  //! The thread's location cache (see locate_cached), set before use as a
+  //! sink
+  vector<CachedLocation>* locations {nullptr};
 
   void operator()(const NdppMatrix& matrix, double E, double weight,
     bool threshold, GridHint hint)
   {
     std::size_t i;
     double f;
-    if (weight == 0.0 || !locate_cached(matrix, E, threshold, hint, i, f))
+    if (weight == 0.0 ||
+        !locate_cached(*locations, matrix, E, threshold, hint, i, f))
       return;
     add(matrix, i, f, weight);
   }
@@ -797,6 +801,12 @@ struct FlightBuffer {
   vector<FlightEntry> entries;
   vector<FlightTerm> terms;
   vector<NuclideState> states;
+  //! Hash table of the entries: the index of an entry or -1 in each slot,
+  //! found by linear probing from the hash of its key (a power of two long)
+  vector<int> table = vector<int>(64, -1);
+  //! Location cache (see locate_cached), kept here so that a thread reaches
+  //! its thread-local data once per event
+  vector<CachedLocation> locations;
 
   FlightBuffer()
   {
@@ -824,9 +834,61 @@ struct FlightBuffer {
         }
       }
     }
+    if (!entries.empty())
+      std::fill(table.begin(), table.end(), -1);
     entries.clear();
     terms.clear();
     states.clear();
+  }
+
+  //! Hash of an entry's key
+  static uint64_t hash(const Tally* tally, int score_index,
+    int64_t filter_index, int i_nuclide, int material, double sqrtkT,
+    double density_mult)
+  {
+    auto mix = [](uint64_t h, uint64_t v) {
+      // From splitmix64
+      h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+      h = (h ^ (h >> 30)) * 0xbf58476d1ce4e5b9ULL;
+      h = (h ^ (h >> 27)) * 0x94d049bb133111ebULL;
+      return h ^ (h >> 31);
+    };
+    uint64_t kT_bits, density_bits;
+    std::memcpy(&kT_bits, &sqrtkT, sizeof(double));
+    std::memcpy(&density_bits, &density_mult, sizeof(double));
+    uint64_t h = reinterpret_cast<uintptr_t>(tally);
+    h = mix(h, static_cast<uint64_t>(score_index));
+    h = mix(h, static_cast<uint64_t>(filter_index));
+    h = mix(h, static_cast<uint64_t>(i_nuclide));
+    h = mix(h, static_cast<uint64_t>(material));
+    h = mix(h, kT_bits);
+    return mix(h, density_bits);
+  }
+
+  //! Put entry n in the table, starting from slot hash
+  void insert(uint64_t hash, int n)
+  {
+    std::size_t mask = table.size() - 1;
+    for (std::size_t k = hash & mask;; k = (k + 1) & mask) {
+      if (table[k] < 0) {
+        table[k] = n;
+        return;
+      }
+    }
+  }
+
+  //! Double the table if it is more than half full
+  void grow()
+  {
+    if (2 * entries.size() <= table.size())
+      return;
+    table.assign(2 * table.size(), -1);
+    for (int n = 0; n < entries.size(); ++n) {
+      const auto& e = entries[n];
+      insert(hash(e.tally, e.score_index, e.filter_index, e.i_nuclide,
+               e.material, e.sqrtkT, e.density_mult),
+        n);
+    }
   }
 };
 
@@ -834,16 +896,17 @@ thread_local FlightBuffer flight_buffer;
 
 //! Records what each matrix gets per unit flux, in place of adding it
 struct RecordingSink {
-  vector<FlightTerm>& terms;
+  FlightBuffer& buf;
 
   void operator()(const NdppMatrix& matrix, double E, double weight,
     bool threshold, GridHint hint)
   {
     std::size_t i;
     double f;
-    if (weight == 0.0 || !locate_cached(matrix, E, threshold, hint, i, f))
+    if (weight == 0.0 ||
+        !locate_cached(buf.locations, matrix, E, threshold, hint, i, f))
       return;
-    terms.push_back({&matrix, weight, i, f});
+    buf.terms.push_back({&matrix, weight, i, f});
   }
 };
 
@@ -1255,11 +1318,14 @@ void score_ndpp_nonanalog(Particle& p, Tally& tally, int score_bin,
   };
   int n_nuclides = i_nuclide >= 0 ? 1 : mat->nuclide_.size();
 
-  // Look for an entry the event can join, most recent first
+  // Look for an entry the event can join
   double sqrtkT = p.sqrtkT();
   double density_mult = p.density_mult();
-  for (int n = buf.entries.size() - 1; n >= 0; --n) {
-    auto& e = buf.entries[n];
+  uint64_t hash = FlightBuffer::hash(&tally, score_index, filter_index,
+    i_nuclide, material, sqrtkT, density_mult);
+  std::size_t mask = buf.table.size() - 1;
+  for (std::size_t k = hash & mask; buf.table[k] >= 0; k = (k + 1) & mask) {
+    auto& e = buf.entries[buf.table[k]];
     if (e.tally != &tally || e.score_index != score_index ||
         e.filter_index != filter_index || e.i_nuclide != i_nuclide ||
         e.material != material || e.sqrtkT != sqrtkT ||
@@ -1282,7 +1348,7 @@ void score_ndpp_nonanalog(Particle& p, Tally& tally, int score_bin,
     flux * filter_weight, static_cast<int>(buf.terms.size()), 0,
     static_cast<int>(buf.states.size()), 0};
   bool nu = score_bin == SCORE_NDPP_NU_SCATTER;
-  RecordingSink sink {buf.terms};
+  RecordingSink sink {buf};
   for (int k = 0; k < n_nuclides; ++k) {
     int j_nuclide = nuclide(k);
     double density =
@@ -1301,6 +1367,11 @@ void score_ndpp_nonanalog(Particle& p, Tally& tally, int score_bin,
   e.n_terms = buf.terms.size() - e.first_term;
   e.n_states = buf.states.size() - e.first_state;
   buf.entries.push_back(e);
+  if (2 * buf.entries.size() > buf.table.size()) {
+    buf.grow();
+  } else {
+    buf.insert(hash, buf.entries.size() - 1);
+  }
 }
 
 void score_ndpp_analog(Particle& p, Tally& tally, int score_bin,
@@ -1323,6 +1394,7 @@ void score_ndpp_analog(Particle& p, Tally& tally, int score_bin,
 
   bool nu = score_bin == SCORE_NDPP_NU_SCATTER;
   DeferredSink sink = deferred_sink(tally, score_index, filter_index);
+  sink.locations = &flight_buffer.locations;
   add_nuclide_scatter(p, i_nuclide, weight * filter_weight / sigma_s, nu, sink);
 }
 
